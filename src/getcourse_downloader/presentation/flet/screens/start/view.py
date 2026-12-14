@@ -188,7 +188,7 @@ class StartScreen:
             height=20,
         )
 
-        self._auth_button = ft.ElevatedButton(
+        self._auth_button = ft.Button(
             "Продолжить",
             on_click=self._on_auth_ready,
             disabled=True,
