@@ -653,8 +653,9 @@ def build_download_lesson_row(
     )
     progress_text = ft.Text(
         "0%",
-        size=10,
-        color=Color.TEXT_MUTED,
+        size=11,
+        color=Color.TEXT_SECONDARY,
+        weight=ft.FontWeight.W_500,
         width=34,
         visible=False,
         text_align=ft.TextAlign.RIGHT,

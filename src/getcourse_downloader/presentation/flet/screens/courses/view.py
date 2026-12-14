@@ -63,6 +63,28 @@ _DOWNLOAD_FOLLOW_PAUSE_SECONDS = 10.0
 _LOGGER = logging.getLogger("getcourse_downloader.ui")
 
 
+_PROCESSING_STAGES = {
+    "prepare": ("Подготовка сегментов", "Подготовка"),
+    "ffmpeg": ("Сборка видео", "Сборка видео"),
+    "audio_ffmpeg": ("Сборка звука", "Сборка звука"),
+    "merge": ("Объединение видео и звука", "Объединение"),
+    "finalizing": ("Сохранение файла", "Сохранение"),
+}
+
+
+def _processing_details(event: DownloadEvent) -> str:
+    if event.media_time_us:
+        minutes, seconds = divmod(event.media_time_us // 1_000_000, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"Обработано {hours:02}:{minutes:02}:{seconds:02}"
+    size = event.processed_bytes or event.input_bytes
+    if size:
+        return f"{size / 1024**2:.1f} МиБ"
+    if event.frame:
+        return f"Кадров обработано: {event.frame}"
+    return "В процессе…"
+
+
 class CoursesScreen:
     def __init__(
         self,
@@ -1503,7 +1525,7 @@ class CoursesScreen:
             on_event=lambda event: self._ui_callbacks.post(
                 partial(self._handle_download_event, event, run_id=run_id),
                 kind="event",
-                replace_key=(run_id, event.lesson_url, event.video_index)
+                replace_key=(run_id, event.lesson_url, event.video_index, event.stage)
                 if event.type is DownloadEventType.PROGRESS
                 else None,
             ),
@@ -1535,10 +1557,16 @@ class CoursesScreen:
         if event.type is DownloadEventType.AUTHENTICATED:
             self._switch_overlay_to_download()
         elif event.type is DownloadEventType.PROGRESS:
-            self._download_title.value = "Загрузка видео"
-            if event.speed_bps is not None:
-                self._speed_text.value = f"Средняя: {self._format_speed(event.speed_bps)}"
-            self._update_last_log(event.message)
+            if event.stage in _PROCESSING_STAGES:
+                self._download_title.value = _PROCESSING_STAGES[event.stage][0]
+                self._speed_text.value = "Средняя: —"
+            else:
+                self._update_last_log(event.message)
+                self._download_title.value = (
+                    "Загрузка звука" if event.stage == "audio_segments" else "Загрузка видео"
+                )
+                if event.speed_bps is not None:
+                    self._speed_text.value = f"Средняя: {self._format_speed(event.speed_bps)}"
             self._update_download_row(event, update_header=True)
             return
         elif event.type is DownloadEventType.LESSON_STARTED:
@@ -1550,6 +1578,9 @@ class CoursesScreen:
                 self._follow_download_lesson(event.lesson_url)
             return
         elif event.type is DownloadEventType.VIDEO_FOUND:
+            self._download_title.value = (
+                "Загрузка звука" if event.stage == "audio_segments" else "Загрузка видео"
+            )
             self._speed_text.value = "Средняя: —"
             self._update_download_row(event, update_header=True)
         elif event.type in {
@@ -1645,15 +1676,24 @@ class CoursesScreen:
             )
         elif event.type in {DownloadEventType.VIDEO_FOUND, DownloadEventType.PROGRESS}:
             row.set_active(True)
-            motions = row.set_status(ft.Icons.DOWNLOADING_ROUNDED, "Загрузка", Color.ACCENT_LIGHT)
+            if event.stage in _PROCESSING_STAGES:
+                motions = row.set_status(
+                    ft.Icons.MOVIE_ROUNDED, _PROCESSING_STAGES[event.stage][1], Color.ACCENT_LIGHT
+                )
+            else:
+                status = "Загрузка звука" if event.stage == "audio_segments" else "Загрузка"
+                motions = row.set_status(ft.Icons.DOWNLOADING_ROUNDED, status, Color.ACCENT_LIGHT)
             row.progress.visible = True
-            row.progress_text.visible = True
-            if event.type is DownloadEventType.PROGRESS:
-                total = event.total or 0
-                current = event.current or 0
-                value = min(1.0, current / total) if total else 0
-                row.progress.value = value
-                row.progress_text.value = f"{round(value * 100)}%"
+            processing = event.stage in _PROCESSING_STAGES
+            row.progress_text.visible = processing or bool(event.total)
+            row.progress_text.width = 136 if processing and not event.total else 34
+            if event.total:
+                current = min(event.current or 0, event.total)
+                row.progress.value = current / event.total
+                row.progress_text.value = f"{current * 100 // event.total}%"
+            else:
+                row.progress.value = None
+                row.progress_text.value = _processing_details(event) if processing else ""
         elif event.type is DownloadEventType.LESSON_COMPLETED:
             row.set_active(False)
             motions = row.set_status(

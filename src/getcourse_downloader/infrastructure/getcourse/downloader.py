@@ -42,6 +42,7 @@ from getcourse_downloader.infrastructure.media.hls import (
     select_stream_variant,
 )
 from getcourse_downloader.infrastructure.media.playlist_identity import playlist_identity
+from getcourse_downloader.infrastructure.media.progress import MediaProgress
 from getcourse_downloader.infrastructure.storage.download_catalog import (
     DownloadedMedia,
     JsonDownloadCatalog,
@@ -916,6 +917,7 @@ class PlaywrightDownloadGateway:
                     output.with_name(f"{output.name}.audio"),
                     item.lesson.title,
                     emit,
+                    audio_only=True,
                     lesson_url=item.lesson.url,
                     referer_url=playlist.referer_url,
                     course_path=item.course_path,
@@ -937,28 +939,39 @@ class PlaywrightDownloadGateway:
                 merged_output = result.output_path.with_name(
                     f"{result.output_path.stem}.merged.mp4"
                 )
-                merged, error_message = await self._hls.merge_audio_video(
-                    result.output_path,
-                    audio_result.output_path,
-                    merged_output,
-                    is_cancelled=self._cancelled.is_set,
+                merge_event = self._event(
+                    item,
+                    DownloadEventType.PROGRESS,
+                    "Объединение видео и звука",
+                    stage="merge",
+                    quality=result.quality,
                 )
-                if not merged:
-                    self._preserve_video_without_audio(result.output_path)
-                    audio_result.output_path.unlink(missing_ok=True)
-                    emit(
-                        self._event(
-                            item,
-                            DownloadEventType.ERROR,
-                            f"Не удалось объединить видео и звук: {error_message}",
-                            stage="ffmpeg",
-                            level="error",
-                            error_code="FFMPEG_FAILED",
-                        )
+                progress = MediaProgress(
+                    replace(merge_event, video_index=video_index, video_total=len(selected)), emit
+                )
+                published = False
+                try:
+                    merged, error_message = await self._hls.merge_audio_video(
+                        result.output_path,
+                        audio_result.output_path,
+                        merged_output,
+                        is_cancelled=self._cancelled.is_set,
+                        progress=progress,
                     )
-                    return _LessonResult(_LessonStatus.FAILED)
-                os.replace(merged_output, result.output_path)
-                audio_result.output_path.unlink(missing_ok=True)
+                    if self._cancelled.is_set():
+                        return _LessonResult(_LessonStatus.CANCELLED)
+                    if not merged:
+                        emit(
+                            progress.failure(f"Не удалось объединить видео и звук: {error_message}")
+                        )
+                        return _LessonResult(_LessonStatus.FAILED)
+                    os.replace(merged_output, result.output_path)
+                    published = True
+                finally:
+                    if not published:
+                        self._preserve_video_without_audio(result.output_path)
+                        merged_output.unlink(missing_ok=True)
+                    audio_result.output_path.unlink(missing_ok=True)
 
             statuses = [result.status for result in download_results]
             if any(status is HlsDownloadStatus.FAILED for status in statuses):

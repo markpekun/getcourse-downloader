@@ -74,10 +74,13 @@ def test_subprocess_gateway_stops_worker_that_no_longer_reports_progress(tmp_pat
         "p.add_argument('--events-file')\n"
         "p.add_argument('--commands-file')\n"
         "a=p.parse_args()\n"
-        "event={'protocol_version':2,'type':'video_found','message':'Загрузка',"
+        "event={'protocol_version':2,'type':'progress','stage':'merge',"
+        "'processed_bytes':1234,'media_time_us':4200000,"
         "'lesson':'Урок','lesson_url':'https://example.com/lesson/1'}\n"
-        "open(a.events_file,'a',encoding='utf-8').write(json.dumps(event)+'\\n')\n"
-        "time.sleep(60)\n",
+        "for _ in range(40):\n"
+        "  with open(a.events_file,'a',encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps(event)+'\\n')\n"
+        "  time.sleep(0.1)\n",
         encoding="utf-8",
     )
     gateway = SubprocessDownloadGateway(
@@ -106,7 +109,11 @@ def test_subprocess_gateway_stops_worker_that_no_longer_reports_progress(tmp_pat
         DownloadEventType.SUMMARY,
     ]
     assert events[-3].error_code == "DOWNLOAD_STALLED"
-    assert Path(events[-3].diagnostic_report).is_file()
+    report = json.loads(Path(events[-3].diagnostic_report).read_text(encoding="utf-8"))
+    assert report["stage"] == "merge"
+    assert report["processed_bytes"] == 1234
+    assert report["media_time_us"] == 4200000
+    assert report["idle_seconds"] >= 1
     assert Path(events[-1].diagnostic_report).name == "last-run.json"
 
 

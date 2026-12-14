@@ -19,6 +19,7 @@ import aiohttp
 from getcourse_downloader.application.ports.download import EventHandler
 from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
 from getcourse_downloader.infrastructure.media.ffmpeg import FfmpegMuxer, normalize_empty_saiz
+from getcourse_downloader.infrastructure.media.progress import MediaProgress
 from getcourse_downloader.infrastructure.storage.filenames import (
     existing_output_paths,
     quality_suffixed_path,
@@ -445,24 +446,51 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     os.replace(temporary, path)
 
 
-def _write_binary_stream(path: Path, segment_paths: list[Path]) -> None:
-    """Keep an MP4 init box and its dependent fragments in a single input stream."""
+def _write_binary_stream(
+    path: Path,
+    segment_paths: list[Path],
+    progress: MediaProgress,
+    is_cancelled: Callable[[], bool] | None,
+    *,
+    normalize: bool = False,
+) -> bool:
+    """Copy in playback order, keeping the checkpoint usable on cancellation."""
     temporary = path.with_name(f"{path.name}.tmp")
     with temporary.open("wb") as destination:
-        for segment_path in segment_paths:
-            with segment_path.open("rb") as source:
-                shutil.copyfileobj(source, destination, length=1024 * 1024)
+        for index, segment_path in enumerate(segment_paths, 1):
+            if is_cancelled and is_cancelled():
+                return False
+            if normalize:
+                destination.write(normalize_empty_saiz(segment_path.read_bytes()))
+            else:
+                with segment_path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        if is_cancelled and is_cancelled():
+                            return False
+                        destination.write(chunk)
+                        progress.advance(processed_bytes=destination.tell())
+            progress.advance(current=index, processed_bytes=destination.tell())
     os.replace(temporary, path)
+    return True
 
 
-def _write_concat_list(path: Path, segment_paths: list[Path]) -> None:
-    """Write an FFmpeg concat-demuxer list without exposing it outside the checkpoint."""
-
-    lines = ["ffconcat version 1.0"]
-    for segment in segment_paths:
-        value = segment.resolve().as_posix().replace("'", r"'\\''")
-        lines.append(f"file '{value}'")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _write_concat_list(
+    path: Path,
+    segment_paths: list[Path],
+    progress: MediaProgress | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> bool:
+    """Write an FFmpeg concat-demuxer list inside the checkpoint."""
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write("ffconcat version 1.0\n")
+        for index, segment in enumerate(segment_paths, 1):
+            if is_cancelled and is_cancelled():
+                return False
+            value = segment.resolve().as_posix().replace("'", r"'\''")
+            stream.write(f"file '{value}'\n")
+            if progress:
+                progress.advance(current=index)
+    return True
 
 
 def _allows_local_decryption_fallback(message: str) -> bool:
@@ -582,12 +610,14 @@ class HlsDownloader:
         destination: Path,
         *,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         return await self._muxer.merge_audio_video(
             video,
             audio,
             destination,
             is_cancelled=is_cancelled,
+            progress=progress,
         )
 
     async def download(
@@ -605,6 +635,7 @@ class HlsDownloader:
         video_index: int = 1,
         video_total: int = 1,
         session_key: HlsKeyDeclaration | None = None,
+        audio_only: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> HlsDownloadResult:
         output_mp4 = output_without_suffix.parent / f"{output_without_suffix.name}.mp4"
@@ -649,6 +680,7 @@ class HlsDownloader:
                 source_host=source_host,
             )
 
+        segment_stage = "audio_segments" if audio_only else "segments"
         parts = urlsplit(playlist_url)
         request_referer = referer_url or lesson_url or f"{parts.scheme}://{parts.netloc}/"
         headers = {
@@ -832,7 +864,7 @@ class HlsDownloader:
                 event(
                     DownloadEventType.VIDEO_FOUND,
                     f"Видео найдено: {completed}/{total}",
-                    stage="segments",
+                    stage=segment_stage,
                     current=completed,
                     total=total,
                     level="success",
@@ -900,7 +932,7 @@ class HlsDownloader:
                                     event(
                                         DownloadEventType.PROGRESS,
                                         f"Сегменты: {completed}/{total}",
-                                        stage="segments",
+                                        stage=segment_stage,
                                         current=completed,
                                         total=total,
                                         speed_bps=speed_bps,
@@ -936,7 +968,7 @@ class HlsDownloader:
                         DownloadEventType.LOG,
                         f"Повторяю загрузку {len(retry_indices)} сегментов "
                         "после временного сбоя сервера",
-                        stage="segments",
+                        stage=segment_stage,
                         current=completed,
                         total=total,
                         level="warning",
@@ -966,7 +998,7 @@ class HlsDownloader:
                     event(
                         DownloadEventType.ERROR,
                         f"{summary}: сегмент {failed_index + 1}/{total}; ошибок: {failed_count}",
-                        stage="segments",
+                        stage=segment_stage,
                         current=completed,
                         total=total,
                         level="error",
@@ -980,97 +1012,118 @@ class HlsDownloader:
                     total_segments=total,
                 )
 
+            def prepare() -> MediaProgress:
+                return MediaProgress(
+                    event(
+                        DownloadEventType.PROGRESS,
+                        "Подготовка сегментов",
+                        stage="prepare",
+                        current=0,
+                        total=total,
+                    ),
+                    emit,
+                )
+
+            def assemble() -> MediaProgress:
+                return MediaProgress(
+                    event(
+                        DownloadEventType.PROGRESS,
+                        "Сборка звука" if audio_only else "Сборка видео",
+                        stage="audio_ffmpeg" if audio_only else "ffmpeg",
+                    ),
+                    emit,
+                )
+
+            cancelled = HlsDownloadResult(
+                HlsDownloadStatus.CANCELLED, resumed_segments=resumed, total_segments=total
+            )
             temporary_output = checkpoint / "output.part.mp4"
             fragmented_mp4 = any(resource.role == "init" for resource in resources)
             if decryption_key_hex is not None:
+                progress = assemble()
                 success, error_message = await self._muxer.decrypt_fragments(
                     segment_paths,
                     temporary_output,
                     decryption_key_hex=decryption_key_hex,
                     is_cancelled=is_cancelled,
+                    progress=progress,
                 )
             elif fragmented_mp4:
                 fragmented_input = checkpoint / "video.fmp4"
-                _write_binary_stream(fragmented_input, segment_paths)
+                if not _write_binary_stream(
+                    fragmented_input, segment_paths, prepare(), is_cancelled
+                ):
+                    return cancelled
+                progress = assemble()
                 success, error_message = await self._muxer.mux(
                     fragmented_input,
                     temporary_output,
                     is_cancelled=is_cancelled,
+                    progress=progress,
                 )
             else:
                 concat_list = checkpoint / "segments.ffconcat"
-                _write_concat_list(concat_list, segment_paths)
+                if not _write_concat_list(concat_list, segment_paths, prepare(), is_cancelled):
+                    return cancelled
+                progress = assemble()
                 success, error_message = await self._muxer.mux_concat(
                     concat_list,
                     temporary_output,
                     is_cancelled=is_cancelled,
+                    progress=progress,
                 )
             if is_cancelled and is_cancelled():
-                return HlsDownloadResult(
-                    HlsDownloadStatus.CANCELLED,
-                    resumed_segments=resumed,
-                    total_segments=total,
-                )
-            if not success and decryption_key_hex is None and not fragmented_mp4:
-                transport_stream = checkpoint / "video.ts"
-                _write_binary_stream(transport_stream, segment_paths)
-                if is_cancelled and is_cancelled():
-                    return HlsDownloadResult(
-                        HlsDownloadStatus.CANCELLED,
-                        resumed_segments=resumed,
-                        total_segments=total,
+                return cancelled
+            if not success and not progress.stalled:
+                if decryption_key_hex is None and not fragmented_mp4:
+                    transport_stream = checkpoint / "video.ts"
+                    if not _write_binary_stream(
+                        transport_stream, segment_paths, prepare(), is_cancelled
+                    ):
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.mux(
+                        transport_stream,
+                        temporary_output,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
                     )
-                success, error_message = await self._muxer.mux(
-                    transport_stream,
-                    temporary_output,
-                    is_cancelled=is_cancelled,
-                )
-            elif (
-                not success
-                and decryption_key_hex is not None
-                and _allows_local_decryption_fallback(error_message)
-            ):
-                encrypted_mp4 = checkpoint / "video.enc.mp4"
-                temporary_encrypted = checkpoint / "video.enc.mp4.tmp"
-                with temporary_encrypted.open("wb") as destination:
-                    for segment_path in segment_paths:
-                        destination.write(normalize_empty_saiz(segment_path.read_bytes()))
-                os.replace(temporary_encrypted, encrypted_mp4)
-                success, error_message = await self._muxer.decrypt_file(
-                    encrypted_mp4,
-                    temporary_output,
-                    decryption_key_hex=decryption_key_hex,
-                    is_cancelled=is_cancelled,
-                )
-                if success:
-                    encrypted_mp4.unlink(missing_ok=True)
+                elif decryption_key_hex is not None and _allows_local_decryption_fallback(
+                    error_message
+                ):
+                    encrypted_mp4 = checkpoint / "video.enc.mp4"
+                    if not _write_binary_stream(
+                        encrypted_mp4, segment_paths, prepare(), is_cancelled, normalize=True
+                    ):
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.decrypt_file(
+                        encrypted_mp4,
+                        temporary_output,
+                        decryption_key_hex=decryption_key_hex,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
+                    )
+                    if success:
+                        encrypted_mp4.unlink(missing_ok=True)
             if is_cancelled and is_cancelled():
-                return HlsDownloadResult(
-                    HlsDownloadStatus.CANCELLED,
-                    resumed_segments=resumed,
-                    total_segments=total,
-                )
+                return cancelled
             if not success:
-                emit(
-                    event(
-                        DownloadEventType.ERROR,
-                        f"Ошибка FFmpeg: {error_message}",
-                        stage="ffmpeg",
-                        level="error",
-                        error_code="FFMPEG_FAILED",
-                    )
-                )
+                emit(progress.failure(f"Ошибка FFmpeg: {error_message}"))
                 return HlsDownloadResult(
                     HlsDownloadStatus.FAILED,
                     resumed_segments=resumed,
                     total_segments=total,
                 )
+            emit(event(DownloadEventType.PROGRESS, "Сохранение файла", stage="finalizing"))
             fallback = (
                 f"{resolved_height}p"
                 if resolved_height
                 else (f"{requested_quality}p" if requested_quality.isdigit() else "")
             )
             quality = await self.probe_quality(temporary_output, fallback)
+            if is_cancelled and is_cancelled():
+                return cancelled
             final_output = quality_suffixed_path(output_without_suffix, quality)
             os.replace(temporary_output, final_output)
             _reset_checkpoint(checkpoint, output_mp4)

@@ -6,8 +6,24 @@ from pathlib import Path
 
 import pytest
 
+from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
+from getcourse_downloader.infrastructure.media import ffmpeg
 from getcourse_downloader.infrastructure.media.ffmpeg import FfmpegMuxer, _supports_sample_aes
+from getcourse_downloader.infrastructure.media.progress import MediaProgress
 from getcourse_downloader.infrastructure.platform.paths import AppPaths
+
+
+class _CompletedProcess:
+    returncode = 0
+
+    def __init__(self):
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_eof()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
+
+    async def wait(self):
+        return 0
 
 
 def _paths(tmp_path) -> AppPaths:
@@ -40,15 +56,9 @@ def test_get_ffmpeg_path_not_found(monkeypatch, tmp_path):
 def test_mux_concat_uses_ffmpeg_concat_demuxer(monkeypatch, tmp_path):
     captured: list[str] = []
 
-    class Process:
-        returncode = 0
-
-        async def communicate(self):
-            return b"", b""
-
     async def create_subprocess_exec(*args, **_kwargs):
         captured.extend(args)
-        return Process()
+        return _CompletedProcess()
 
     paths = _paths(tmp_path)
     paths.resources.mkdir()
@@ -63,6 +73,11 @@ def test_mux_concat_uses_ffmpeg_concat_demuxer(monkeypatch, tmp_path):
     assert captured[1:] == [
         "-abort_on",
         "empty_output",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "2",
         "-y",
         "-f",
         "concat",
@@ -95,15 +110,8 @@ def test_decrypt_fragments_streams_sources_and_places_key_before_input(monkeypat
         async def wait_closed(self):
             return None
 
-    class Process:
-        returncode = 0
+    class Process(_CompletedProcess):
         stdin = Stdin()
-
-        async def communicate(self):
-            return b"", b""
-
-        async def wait(self):
-            return 0
 
     async def create_subprocess_exec(*args, **_kwargs):
         captured.extend(args)
@@ -160,15 +168,8 @@ def test_decrypt_fragments_ignores_empty_saiz_without_changing_media_payload(mon
         async def wait_closed(self):
             return None
 
-    class Process:
-        returncode = 0
+    class Process(_CompletedProcess):
         stdin = Stdin()
-
-        async def communicate(self):
-            return b"", b""
-
-        async def wait(self):
-            return 0
 
     async def create_subprocess_exec(*_args, **_kwargs):
         return Process()
@@ -205,18 +206,9 @@ def test_sample_aes_version_gate(version_output, supported):
 def test_decrypt_file_uses_local_input_and_copy(monkeypatch, tmp_path):
     captured: list[str] = []
 
-    class Process:
-        returncode = 0
-
-        async def communicate(self):
-            return b"", b""
-
-        async def wait(self):
-            return 0
-
     async def create_subprocess_exec(*args, **_kwargs):
         captured.extend(args)
-        return Process()
+        return _CompletedProcess()
 
     paths = _paths(tmp_path)
     paths.resources.mkdir()
@@ -236,6 +228,11 @@ def test_decrypt_file_uses_local_input_and_copy(monkeypatch, tmp_path):
     assert captured[1:] == [
         "-abort_on",
         "empty_output",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        "2",
         "-y",
         "-v",
         "error",
@@ -291,5 +288,50 @@ def test_task_cancellation_reaps_the_running_media_process(monkeypatch, tmp_path
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         assert returncode is not None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("blocked_input", [False, True])
+def test_inactivity_stops_repeated_ffmpeg_samples_and_blocked_input(
+    monkeypatch, tmp_path, blocked_input
+):
+    async def scenario():
+        spawn_process = asyncio.create_subprocess_exec
+        processes = []
+
+        async def spawn(*_args, **kwargs):
+            script = (
+                "import time\n"
+                "for _ in range(100):\n"
+                "    print('frame=4\\ntotal_size=512\\nout_time_us=120000\\nprogress=continue',"
+                " flush=True)\n"
+                "    time.sleep(0.05)"
+            )
+            process = await spawn_process(sys.executable, "-c", script, **kwargs)
+            processes.append(process)
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(ffmpeg, "_FFMPEG_IDLE_SECONDS", 0.7)
+        muxer = FfmpegMuxer(_paths(tmp_path))
+        monkeypatch.setattr(muxer, "executable", lambda: sys.executable)
+        progress = MediaProgress(DownloadEvent(DownloadEventType.PROGRESS, stage="ffmpeg"))
+        source = tmp_path / "segment.bin"
+        output = tmp_path / "output.mp4"
+        if blocked_input:
+            source.write_bytes(bytes(2 * 1024 * 1024))
+            operation = muxer.decrypt_fragments(
+                [source], output, decryption_key_hex="00" * 16, progress=progress
+            )
+        else:
+            operation = muxer.mux(source, output, progress=progress)
+        success, message = await asyncio.wait_for(operation, timeout=4)
+        assert not success
+        failure = progress.failure(message)
+        assert failure.error_code == "FFMPEG_STALLED"
+        assert failure.frame == 4 and failure.processed_bytes == 512
+        assert failure.media_time_us == 120000
+        assert processes[0].returncode is not None
 
     asyncio.run(scenario())

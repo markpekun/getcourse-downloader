@@ -9,7 +9,54 @@ import shutil
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
+from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
+from getcourse_downloader.infrastructure.media.progress import MediaProgress
 from getcourse_downloader.infrastructure.platform.paths import AppPaths
+
+_FFMPEG_IDLE_SECONDS = 300.0
+_STALL_MESSAGE = "Нет прогресса обработки в течение 5 минут"
+_PROGRESS_FIELDS = {
+    "total_size": "processed_bytes",
+    "out_time_us": "media_time_us",
+    "frame": "frame",
+}
+
+
+async def _read_progress(stream: asyncio.StreamReader, progress: MediaProgress) -> None:
+    sample: dict[str, int] = {}
+    async for line in stream:
+        key, _, value = line.decode("ascii", errors="replace").strip().partition("=")
+        if key == "progress":
+            progress.advance(**sample)
+            sample.clear()
+        elif key in _PROGRESS_FIELDS and value.strip().isdigit():
+            sample[_PROGRESS_FIELDS[key]] = int(value)
+
+
+async def _read_errors(stream: asyncio.StreamReader) -> bytes:
+    tail = b""
+    while chunk := await stream.read(16384):
+        tail = (tail + chunk)[-4096:]
+    return tail
+
+
+async def _feed_fragments(
+    writer: asyncio.StreamWriter, sources: Sequence[Path], progress: MediaProgress
+) -> None:
+    sent = 0
+    try:
+        for path in sources:
+            data = normalize_empty_saiz(path.read_bytes())
+            for offset in range(0, len(data), 1024 * 1024):
+                chunk = data[offset : offset + 1024 * 1024]
+                writer.write(chunk)
+                await writer.drain()
+                sent += len(chunk)
+                progress.advance(input_bytes=sent)
+                await asyncio.sleep(0)
+    finally:
+        writer.close()
+    await writer.wait_closed()
 
 
 def _mp4_boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, int, int, int]]:
@@ -116,10 +163,12 @@ class FfmpegMuxer:
         destination: Path,
         *,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         return await self._run_mux(
             ("-y", "-i", str(source), "-c", "copy", "-bsf:a", "aac_adtstoasc", str(destination)),
             is_cancelled=is_cancelled,
+            progress=progress,
         )
 
     async def mux_concat(
@@ -128,6 +177,7 @@ class FfmpegMuxer:
         destination: Path,
         *,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         return await self._run_mux(
             (
@@ -145,6 +195,7 @@ class FfmpegMuxer:
                 str(destination),
             ),
             is_cancelled=is_cancelled,
+            progress=progress,
         )
 
     async def decrypt_file(
@@ -154,6 +205,7 @@ class FfmpegMuxer:
         *,
         decryption_key_hex: str,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         self._validate_decryption_key(decryption_key_hex)
         return await self._run_mux(
@@ -172,6 +224,7 @@ class FfmpegMuxer:
                 str(destination),
             ),
             is_cancelled=is_cancelled,
+            progress=progress,
             redactions=(decryption_key_hex,),
         )
 
@@ -182,6 +235,7 @@ class FfmpegMuxer:
         destination: Path,
         *,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         return await self._run_mux(
             (
@@ -201,6 +255,7 @@ class FfmpegMuxer:
                 str(destination),
             ),
             is_cancelled=is_cancelled,
+            progress=progress,
         )
 
     async def decrypt_fragments(
@@ -210,69 +265,29 @@ class FfmpegMuxer:
         *,
         decryption_key_hex: str,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         self._validate_decryption_key(decryption_key_hex)
-        flags = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        process = await asyncio.create_subprocess_exec(
-            self.executable(),
-            "-abort_on",
-            "empty_output",
-            "-y",
-            "-v",
-            "error",
-            "-decryption_key",
-            decryption_key_hex,
-            "-i",
-            "pipe:0",
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            str(destination),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=flags,
+        return await self._run_mux(
+            (
+                "-y",
+                "-v",
+                "error",
+                "-decryption_key",
+                decryption_key_hex,
+                "-i",
+                "pipe:0",
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                str(destination),
+            ),
+            sources=sources,
+            is_cancelled=is_cancelled,
+            progress=progress,
+            redactions=(decryption_key_hex,),
         )
-        communicate: asyncio.Task[tuple[bytes, bytes]] | None = None
-        try:
-            if process.stdin is None:
-                return False, "ffmpeg stdin недоступен"
-            for source_path in sources:
-                data = normalize_empty_saiz(source_path.read_bytes())
-                for offset in range(0, len(data), 1024 * 1024):
-                    if is_cancelled and is_cancelled():
-                        return False, "cancelled"
-                    process.stdin.write(data[offset : offset + 1024 * 1024])
-                    await process.stdin.drain()
-            process.stdin.close()
-            wait_closed = getattr(process.stdin, "wait_closed", None)
-            if wait_closed is not None:
-                await wait_closed()
-            communicate = asyncio.create_task(process.communicate())
-            started_at = asyncio.get_running_loop().time()
-            while not communicate.done():
-                if is_cancelled and is_cancelled():
-                    return False, "cancelled"
-                if asyncio.get_running_loop().time() - started_at >= 300:
-                    return False, "ffmpeg завис (таймаут 5 минут)"
-                await asyncio.sleep(0.1)
-            _, stderr = await communicate
-        except (BrokenPipeError, ConnectionResetError, OSError) as error:
-            return False, str(error).replace(decryption_key_hex, "[redacted]")
-        finally:
-            if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                if communicate is not None:
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await communicate
-                await process.wait()
-        if process.returncode != 0:
-            return False, stderr.decode("utf-8", errors="replace")[-300:].replace(
-                decryption_key_hex, "[redacted]"
-            )
-        return True, ""
 
     @staticmethod
     def _validate_decryption_key(value: str) -> None:
@@ -284,41 +299,70 @@ class FfmpegMuxer:
         arguments: tuple[str, ...],
         *,
         is_cancelled: Callable[[], bool] | None,
+        progress: MediaProgress | None,
+        sources: Sequence[Path] | None = None,
         redactions: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
+        if is_cancelled and is_cancelled():
+            return False, "cancelled"
+        if progress is None:
+            progress = MediaProgress(DownloadEvent(DownloadEventType.PROGRESS, stage="ffmpeg"))
         flags = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         process = await asyncio.create_subprocess_exec(
             self.executable(),
             "-abort_on",
             "empty_output",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            "-stats_period",
+            "2",
             *arguments,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if sources is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             creationflags=flags,
         )
-        communicate = asyncio.create_task(process.communicate())
-        started_at = asyncio.get_running_loop().time()
+        assert process.stdout is not None and process.stderr is not None
+        errors = asyncio.create_task(_read_errors(process.stderr))
+        reader = asyncio.create_task(_read_progress(process.stdout, progress))
+        tasks: list[asyncio.Task[object]] = [errors, reader, asyncio.create_task(process.wait())]
+        writer = None
+        if sources is not None:
+            assert process.stdin is not None
+            writer = asyncio.create_task(_feed_fragments(process.stdin, sources, progress))
+            tasks.append(writer)
         try:
-            while not communicate.done():
+            pending = set(tasks)
+            while pending:
                 if is_cancelled and is_cancelled():
                     return False, "cancelled"
-                if asyncio.get_running_loop().time() - started_at >= 300:
-                    return False, "ffmpeg завис (таймаут 5 минут)"
-                await asyncio.sleep(0.1)
-            _, stderr = await communicate
+                if progress.idle >= _FFMPEG_IDLE_SECONDS:
+                    progress.stalled = True
+                    return False, _STALL_MESSAGE
+                done, pending = await asyncio.wait(
+                    pending, timeout=0.1, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    task.result()
+        except OSError as error:
+            message = str(error)
+        else:
+            if process.returncode == 0:
+                return True, ""
+            message = errors.result().decode("utf-8", errors="replace")
         finally:
             if process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await communicate
-                await process.wait()
-        if process.returncode != 0:
-            message = stderr.decode("utf-8", errors="replace")[-300:]
-            for secret in redactions:
-                message = message.replace(secret, "[redacted]")
-            return False, message
-        return True, ""
+            # Drain both pipes even when the writer is blocked or the parent was cancelled.
+            if writer is not None:
+                writer.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await process.wait()
+        for secret in redactions:
+            message = message.replace(secret, "[redacted]")
+        return False, message[-300:]
 
     async def probe_height(self, media: Path) -> int | None:
         executable = self.probe_executable()

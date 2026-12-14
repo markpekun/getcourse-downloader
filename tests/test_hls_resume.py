@@ -179,6 +179,7 @@ class _Muxer:
         destination: Path,
         *,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.concat_sources.append(source)
@@ -198,6 +199,7 @@ class _Muxer:
         destination: Path,
         *,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.mux_sources.append(source)
@@ -213,6 +215,7 @@ class _Muxer:
         *,
         decryption_key_hex: str,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.decrypt_sources = list(sources)
@@ -230,6 +233,7 @@ class _Muxer:
         *,
         decryption_key_hex: str,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del decryption_key_hex, is_cancelled
         self.decrypt_file_sources.append(source.read_bytes())
@@ -1325,5 +1329,10 @@ def test_average_speed_is_reported_every_three_seconds_and_on_completion(
     )
 
     assert result.status is HlsDownloadStatus.DOWNLOADED
-    speeds = [event.speed_bps for event in events if event.type is DownloadEventType.PROGRESS]
+    speeds = [
+        event.speed_bps
+        for event in events
+        if event.type is DownloadEventType.PROGRESS and event.stage == "segments"
+    ]
+    assert [event.stage for event in events[-4:]] == ["prepare", "prepare", "ffmpeg", "finalizing"]
     assert speeds == [None, None, 100.0, 100.0]

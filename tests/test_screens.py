@@ -424,6 +424,30 @@ def test_download_row_states_are_keyed_by_lesson_url():
     )
     assert lesson_row.status_text.value == "Загрузка"
 
+    for stage, status in (
+        ("prepare", "Подготовка"),
+        ("ffmpeg", "Сборка видео"),
+        ("audio_segments", "Загрузка звука"),
+        ("audio_ffmpeg", "Сборка звука"),
+        ("merge", "Объединение"),
+        ("finalizing", "Сохранение"),
+    ):
+        known_total = stage in {"prepare", "audio_segments"}
+        screen._update_download_row(
+            DownloadEvent(
+                DownloadEventType.PROGRESS,
+                lesson_url=item.lesson.url,
+                stage=stage,
+                current=1 if known_total else None,
+                total=4 if known_total else None,
+                media_time_us=3_723_000_000 if stage == "merge" else None,
+            )
+        )
+        assert lesson_row.status_text.value == status
+        assert lesson_row.progress.value == (0.25 if known_total else None)
+        if stage == "merge":
+            assert lesson_row.progress_text.value == "Обработано 01:02:03"
+
     screen._update_download_row(
         DownloadEvent(
             DownloadEventType.LESSON_COMPLETED,
