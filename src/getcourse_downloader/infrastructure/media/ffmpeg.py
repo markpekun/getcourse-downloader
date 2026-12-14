@@ -40,15 +40,30 @@ async def _read_errors(stream: asyncio.StreamReader) -> bytes:
     return tail
 
 
+def _fragment_chunks(path: Path, normalize: bool) -> Iterator[bytes]:
+    chunk_size = 1024 * 1024
+    if normalize:
+        # SAMPLE-AES needs complete MP4 boxes before the fragment can be sent.
+        data = normalize_empty_saiz(path.read_bytes())
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
+    else:
+        with path.open("rb") as source:
+            while chunk := source.read(chunk_size):
+                yield chunk
+
+
 async def _feed_fragments(
-    writer: asyncio.StreamWriter, sources: Sequence[Path], progress: MediaProgress
+    writer: asyncio.StreamWriter,
+    sources: Sequence[Path],
+    progress: MediaProgress,
+    *,
+    normalize: bool,
 ) -> None:
     sent = 0
     try:
         for path in sources:
-            data = normalize_empty_saiz(path.read_bytes())
-            for offset in range(0, len(data), 1024 * 1024):
-                chunk = data[offset : offset + 1024 * 1024]
+            for chunk in _fragment_chunks(path, normalize):
                 writer.write(chunk)
                 await writer.drain()
                 sent += len(chunk)
@@ -171,6 +186,34 @@ class FfmpegMuxer:
             progress=progress,
         )
 
+    async def mux_fragments(
+        self,
+        sources: Sequence[Path],
+        destination: Path,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
+    ) -> tuple[bool, str]:
+        """Read a continuous transport stream or init + fMP4 fragments in playlist order."""
+        return await self._run_mux(
+            (
+                "-y",
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                "pipe:0",
+                "-c",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc",
+                str(destination),
+            ),
+            sources=sources,
+            is_cancelled=is_cancelled,
+            progress=progress,
+        )
+
     async def mux_concat(
         self,
         source: Path,
@@ -284,6 +327,7 @@ class FfmpegMuxer:
                 str(destination),
             ),
             sources=sources,
+            normalize=True,
             is_cancelled=is_cancelled,
             progress=progress,
             redactions=(decryption_key_hex,),
@@ -301,6 +345,7 @@ class FfmpegMuxer:
         is_cancelled: Callable[[], bool] | None,
         progress: MediaProgress | None,
         sources: Sequence[Path] | None = None,
+        normalize: bool = False,
         redactions: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
         if is_cancelled and is_cancelled():
@@ -330,7 +375,9 @@ class FfmpegMuxer:
         writer = None
         if sources is not None:
             assert process.stdin is not None
-            writer = asyncio.create_task(_feed_fragments(process.stdin, sources, progress))
+            writer = asyncio.create_task(
+                _feed_fragments(process.stdin, sources, progress, normalize=normalize)
+            )
             tasks.append(writer)
         try:
             pending = set(tasks)
