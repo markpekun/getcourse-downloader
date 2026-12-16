@@ -7,6 +7,7 @@ import pytest
 
 from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
 from getcourse_downloader.domain.models import DownloadSummary
+from getcourse_downloader.infrastructure.platform import external_links
 from getcourse_downloader.presentation.flet.screens.courses import view as courses_view
 from getcourse_downloader.presentation.flet.screens.courses.state import CoursesViewState
 from getcourse_downloader.presentation.flet.screens.courses.view import CoursesScreen
@@ -126,9 +127,15 @@ def test_support_and_instruction_can_be_closed(instruction):
 def test_links_open_existing_addresses_without_changing_step(monkeypatch):
     contact_url = "https://contact.example/help"
     project_url = "https://project.example/source"
+    opened = []
     monkeypatch.setattr(courses_view, "_CONTACT_URL", contact_url)
     monkeypatch.setattr(courses_view, "_GITHUB_URL", project_url)
-    screen, opened = _screen()
+    monkeypatch.setattr(
+        courses_view,
+        "open_url_in_system_browser",
+        lambda url: opened.append(url) or True,
+    )
+    screen, _ = _screen()
     screen._show_completion_overlay("Скачано: 1")
     _action(screen, "completion-next").on_click(None)
     content = _content(screen)
@@ -139,6 +146,54 @@ def test_links_open_existing_addresses_without_changing_step(monkeypatch):
     _action(screen, "completion-help").on_click(None)
     asyncio.run(_action(screen, "completion-github").on_click(None))
     assert opened[-1] == project_url
+
+
+def test_links_fallback_to_url_launcher_and_notify_when_all_openers_fail(monkeypatch):
+    project_url = "https://project.example/source"
+    monkeypatch.setattr(courses_view, "_GITHUB_URL", project_url)
+    monkeypatch.setattr(courses_view, "open_url_in_system_browser", lambda _url: False)
+    screen, _ = _screen()
+    fallback_calls = []
+
+    class _FakeLauncher:
+        async def launch_url(self, url, *, mode):
+            fallback_calls.append((url, mode))
+
+    screen._url_launcher = _FakeLauncher()
+    snacks = []
+    screen._show_snack = lambda message, is_error=False: snacks.append((message, is_error))
+    screen._show_completion_overlay("Скачано: 1")
+    _action(screen, "completion-next").on_click(None)
+
+    asyncio.run(_action(screen, "completion-github").on_click(None))
+    assert fallback_calls == [(project_url, ft.LaunchMode.EXTERNAL_APPLICATION)]
+    assert snacks == []
+
+    class _FailingLauncher:
+        async def launch_url(self, url, *, mode):
+            raise RuntimeError("launcher failed")
+
+    screen._url_launcher = _FailingLauncher()
+    asyncio.run(_action(screen, "completion-github").on_click(None))
+    assert len(snacks) == 1
+    assert snacks[0][1] is True
+
+
+@pytest.mark.parametrize(("exit_code", "opened"), [(0, True), (1, False)])
+def test_windows_link_is_delegated_to_explorer_with_url_as_data(monkeypatch, exit_code, opened):
+    url = "https://project.example/source?topic=a&view=b"
+    monkeypatch.setattr(external_links.sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", "C:/Windows")
+
+    def run(command, *, env, **_kwargs):
+        assert command[0].endswith("powershell.exe")
+        assert ".Document.Application.ShellExecute($env:GCD_EXTERNAL_URL" in command[-1]
+        assert url not in command[-1]
+        assert env["GCD_EXTERNAL_URL"] == url
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(external_links.subprocess, "run", run)
+    assert external_links.open_url_in_system_browser(url) is opened
 
 
 def test_new_completion_starts_with_new_result():

@@ -12,6 +12,9 @@ from getcourse_downloader.domain.errors import DownloaderError
 from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
 from getcourse_downloader.domain.models import Course, DownloadSummary, Lesson, SelectedLesson
 from getcourse_downloader.infrastructure.diagnostics.ui_lifecycle import trace_operation
+from getcourse_downloader.infrastructure.platform.external_links import (
+    open_url_in_system_browser,
+)
 from getcourse_downloader.presentation.flet.lifecycle import UiCallbacks
 from getcourse_downloader.presentation.flet.screens.courses.completion import CompletionFlow
 from getcourse_downloader.presentation.flet.screens.courses.components import (
@@ -132,6 +135,7 @@ class CoursesScreen:
         self._course_trees: dict[int, CourseTreeView] = {}
 
         self.file_picker = ft.FilePicker()
+        self._url_launcher = ft.UrlLauncher()
 
         self._search_query = ft.TextField(
             hint_text="Поиск уроков...",
@@ -1978,11 +1982,32 @@ class CoursesScreen:
             ),
         )
 
+    async def _open_external_url(self, url: str, *, target: str) -> None:
+        ft.context.disable_auto_update()
+        if not url.startswith(("https://", "http://")):
+            return
+        opened = await asyncio.to_thread(open_url_in_system_browser, url)
+        if not opened:
+            launcher = getattr(self, "_url_launcher", None)
+            if launcher is not None:
+                try:
+                    await launcher.launch_url(url, mode=ft.LaunchMode.EXTERNAL_APPLICATION)
+                    opened = True
+                except Exception as error:
+                    _LOGGER.warning(
+                        "external_link_launcher_failed target=%s error_type=%s",
+                        target,
+                        type(error).__name__,
+                    )
+        _LOGGER.info("external_link_open target=%s opened=%s", target, opened)
+        if not opened:
+            self._show_snack("Не удалось открыть ссылку в браузере", is_error=True)
+
     async def _open_github(self, _event=None) -> None:
-        await self.page.launch_url(_GITHUB_URL)
+        await self._open_external_url(_GITHUB_URL, target="github")
 
     async def _open_contact(self, _event=None) -> None:
-        await self.page.launch_url(_CONTACT_URL)
+        await self._open_external_url(_CONTACT_URL, target="contact")
 
     @trace_operation("completion_close")
     def _close_completion_overlay(self, _event=None) -> None:
