@@ -19,6 +19,12 @@ import aiohttp
 from getcourse_downloader.application.ports.download import EventHandler
 from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
 from getcourse_downloader.infrastructure.media.ffmpeg import FfmpegMuxer, normalize_empty_saiz
+from getcourse_downloader.infrastructure.media.progress import MediaProgress
+from getcourse_downloader.infrastructure.media.segment_transfer import (
+    TRANSIENT_STATUSES,
+    SegmentPool,
+    save_segment,
+)
 from getcourse_downloader.infrastructure.storage.filenames import (
     existing_output_paths,
     quality_suffixed_path,
@@ -30,12 +36,7 @@ _monotonic = time.monotonic
 _TRANSIENT_SEGMENT_ERRORS = {
     "NETWORK_TIMEOUT",
     "CONNECTION_FAILED",
-    "HTTP_408",
-    "HTTP_429",
-    "HTTP_500",
-    "HTTP_502",
-    "HTTP_503",
-    "HTTP_504",
+    *(f"HTTP_{status}" for status in TRANSIENT_STATUSES),
 }
 _VOLATILE_QUERY_PARAMETERS = {
     "access_token",
@@ -113,6 +114,7 @@ class HlsMediaResource:
     url: str
     byte_range: HlsByteRange | None
     role: Literal["init", "media"]
+    duration: float | None = None
 
 
 def _hls_attributes(attribute_list: str) -> dict[str, str]:
@@ -199,10 +201,15 @@ def parse_media_resources(playlist: str, playlist_url: str) -> tuple[HlsMediaRes
     resources: list[HlsMediaResource] = []
     pending_init: HlsMediaResource | None = None
     pending_range: str | None = None
+    duration: float | None = None
     next_offset_by_url: dict[str, int] = {}
     for raw_line in playlist.splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            seconds = line.split(":", 1)[1].split(",", 1)[0].strip()
+            duration = float(seconds) if re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]+)?", seconds) else None
             continue
         if line.startswith("#EXT-X-MAP:"):
             attributes = _hls_attributes(line.split(":", 1)[1])
@@ -247,7 +254,8 @@ def parse_media_resources(playlist: str, playlist_url: str) -> tuple[HlsMediaRes
                 pending_init = HlsMediaResource(url, pending_init.byte_range, "init")
             resources.append(pending_init)
             pending_init = None
-        resources.append(HlsMediaResource(url, byte_range, "media"))
+        resources.append(HlsMediaResource(url, byte_range, "media", duration))
+        duration = None
 
     if pending_range is not None:
         raise HlsKeyError("HLS byte range has no media URI")
@@ -445,24 +453,85 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     os.replace(temporary, path)
 
 
-def _write_binary_stream(path: Path, segment_paths: list[Path]) -> None:
-    """Keep an MP4 init box and its dependent fragments in a single input stream."""
+def _write_binary_stream(
+    path: Path,
+    segment_paths: list[Path],
+    progress: MediaProgress,
+    is_cancelled: Callable[[], bool] | None,
+    *,
+    normalize: bool = False,
+) -> bool:
+    """Copy in playback order, keeping the checkpoint usable on cancellation."""
     temporary = path.with_name(f"{path.name}.tmp")
     with temporary.open("wb") as destination:
-        for segment_path in segment_paths:
-            with segment_path.open("rb") as source:
-                shutil.copyfileobj(source, destination, length=1024 * 1024)
+        for index, segment_path in enumerate(segment_paths, 1):
+            if is_cancelled and is_cancelled():
+                return False
+            if normalize:
+                destination.write(normalize_empty_saiz(segment_path.read_bytes()))
+            else:
+                with segment_path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        if is_cancelled and is_cancelled():
+                            return False
+                        destination.write(chunk)
+                        progress.advance(processed_bytes=destination.tell())
+            progress.advance(current=index, processed_bytes=destination.tell())
     os.replace(temporary, path)
+    return True
 
 
-def _write_concat_list(path: Path, segment_paths: list[Path]) -> None:
-    """Write an FFmpeg concat-demuxer list without exposing it outside the checkpoint."""
+def _write_concat_list(
+    path: Path,
+    segment_paths: list[Path],
+    progress: MediaProgress | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    *,
+    resources: tuple[HlsMediaResource, ...] = (),
+) -> bool:
+    """Write an FFmpeg concat-demuxer list inside the checkpoint."""
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write("ffconcat version 1.0\n")
+        for index, segment in enumerate(segment_paths, 1):
+            if is_cancelled and is_cancelled():
+                return False
+            value = segment.resolve().as_posix().replace("'", r"'\''")
+            stream.write(f"file '{value}'\n")
+            if resources:
+                duration = resources[index - 1].duration
+                if duration:
+                    stream.write(f"duration {duration:.6f}\n")
+            if progress:
+                progress.advance(current=index)
+    return True
 
-    lines = ["ffconcat version 1.0"]
-    for segment in segment_paths:
-        value = segment.resolve().as_posix().replace("'", r"'\\''")
-        lines.append(f"file '{value}'")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+def _can_stream(playlist: str, resources: tuple[HlsMediaResource, ...], first: Path) -> bool:
+    if any(line.strip() == "#EXT-X-DISCONTINUITY" for line in playlist.splitlines()):
+        return False
+    init_count = sum(item.role == "init" for item in resources)
+    if init_count:
+        return init_count == 1 and resources[0].role == "init"
+    # A playlist may contain independent MP4 or AAC files even without EXT-X-MAP.
+    with first.open("rb") as source:
+        header = source.read(377)
+    # MPEG-TS uses a 0x47 sync byte at the start of every 188-byte packet.
+    return header[::188] == b"\x47" * 3
+
+
+def _matches_timeline(resources: tuple[HlsMediaResource, ...], progress: MediaProgress) -> bool:
+    """Retry with seekable inputs if stream copy lost time across a timestamp reset."""
+    actual = progress.event.media_time_us
+    if actual is None:
+        return True
+    expected = 0.0
+    for item in resources:
+        if item.role == "media":
+            if not item.duration:
+                return True
+            expected += item.duration
+    # Allow for encoder padding and per-segment rounding in HLS manifests.
+    return abs(actual / 1_000_000 - expected) <= max(0.5, expected * 0.001)
 
 
 def _allows_local_decryption_fallback(message: str) -> bool:
@@ -582,12 +651,14 @@ class HlsDownloader:
         destination: Path,
         *,
         is_cancelled: Callable[[], bool] | None = None,
+        progress: MediaProgress | None = None,
     ) -> tuple[bool, str]:
         return await self._muxer.merge_audio_video(
             video,
             audio,
             destination,
             is_cancelled=is_cancelled,
+            progress=progress,
         )
 
     async def download(
@@ -605,6 +676,7 @@ class HlsDownloader:
         video_index: int = 1,
         video_total: int = 1,
         session_key: HlsKeyDeclaration | None = None,
+        audio_only: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> HlsDownloadResult:
         output_mp4 = output_without_suffix.parent / f"{output_without_suffix.name}.mp4"
@@ -629,6 +701,7 @@ class HlsDownloader:
             total: int | None = None,
             level: str = "info",
             speed_bps: float | None = None,
+            processed_bytes: int | None = None,
             error_code: str = "",
             source_host: str = "",
         ) -> DownloadEvent:
@@ -644,11 +717,13 @@ class HlsDownloader:
                 current=current,
                 total=total,
                 speed_bps=speed_bps,
+                processed_bytes=processed_bytes,
                 level=level,
                 error_code=error_code,
                 source_host=source_host,
             )
 
+        segment_stage = "audio_segments" if audio_only else "segments"
         parts = urlsplit(playlist_url)
         request_referer = referer_url or lesson_url or f"{parts.scheme}://{parts.netloc}/"
         headers = {
@@ -832,111 +907,125 @@ class HlsDownloader:
                 event(
                     DownloadEventType.VIDEO_FOUND,
                     f"Видео найдено: {completed}/{total}",
-                    stage="segments",
+                    stage=segment_stage,
                     current=completed,
                     total=total,
                     level="success",
                 )
             )
 
-            semaphore = asyncio.Semaphore(self._concurrency)
+            pool = SegmentPool(self._concurrency)
             last_progress_report = float("-inf")
             started_at = _monotonic()
             last_speed_report = started_at
             transferred_bytes = 0
             segment_failures: dict[int, tuple[str, str, str]] = {}
 
-            async def download_segment(index: int, resource: HlsMediaResource) -> bool:
-                nonlocal completed, last_progress_report, last_speed_report, transferred_bytes
-                url = resource.url
+            last_chunk_report = time.monotonic()
+
+            def report_progress(now: float) -> None:
+                nonlocal last_progress_report, last_speed_report, last_chunk_report
+                last_progress_report = now
+                last_chunk_report = time.monotonic()
+                speed_bps = None
+                if now - last_speed_report >= _SPEED_UPDATE_SECONDS or completed == total:
+                    last_speed_report = now
+                    speed_bps = transferred_bytes / max(now - started_at, 0.001)
+                emit(
+                    event(
+                        DownloadEventType.PROGRESS,
+                        f"Сегменты: {completed}/{total}",
+                        stage=segment_stage,
+                        current=completed,
+                        total=total,
+                        speed_bps=speed_bps,
+                        processed_bytes=transferred_bytes,
+                    )
+                )
+
+            def received(size: int) -> None:
+                nonlocal transferred_bytes
+                transferred_bytes += size
+                if time.monotonic() - last_chunk_report >= 2:
+                    report_progress(_monotonic())
+
+            async def download_segment(index: int) -> None:
+                nonlocal completed
+                resource = resources[index]
                 path = segment_paths[index]
                 if path.is_file() and path.stat().st_size > 0:
-                    return True
-                async with semaphore:
-                    for attempt in range(3):
-                        if is_cancelled and is_cancelled():
-                            return False
-                        temporary = path.with_suffix(".tmp")
-                        try:
-                            request_headers = None
-                            if resource.byte_range is not None:
-                                start = resource.byte_range.offset
-                                end = start + resource.byte_range.length - 1
-                                request_headers = {"Range": f"bytes={start}-{end}"}
-                            async with session.get(url, headers=request_headers) as response:
+                    return
+                temporary = path.with_suffix(".tmp")
+                request_headers = None
+                byte_range = resource.byte_range
+                if byte_range is not None:
+                    start = byte_range.offset
+                    end = start + byte_range.length - 1
+                    request_headers = {
+                        "Range": f"bytes={start}-{end}",
+                        "Accept-Encoding": "identity",
+                    }
+                for attempt in range(3):
+                    if is_cancelled and is_cancelled():
+                        return
+                    published = False
+                    try:
+                        async with pool.request():
+                            if is_cancelled and is_cancelled():
+                                return
+                            async with session.get(
+                                resource.url, headers=request_headers
+                            ) as response:
                                 response.raise_for_status()
-                                content = await response.read()
-                            if resource.byte_range is not None:
-                                expected = resource.byte_range.length
-                                if len(content) != expected:
-                                    start = resource.byte_range.offset
-                                    end = start + expected
-                                    if len(content) >= end:
-                                        content = content[start:end]
-                                    else:
-                                        raise OSError("invalid HLS byte range length")
-                            if not content:
-                                raise OSError("empty HLS segment")
-                            temporary.write_bytes(content)
-                            os.replace(temporary, path)
-                            segment_failures.pop(index, None)
-                            completed += 1
-                            transferred_bytes += len(content)
-                            now = _monotonic()
-                            if (
-                                now - last_progress_report >= _PROGRESS_UPDATE_SECONDS
-                                or completed == total
-                            ):
-                                last_progress_report = now
-                                speed_bps = None
-                                if (
-                                    now - last_speed_report >= _SPEED_UPDATE_SECONDS
-                                    or completed == total
-                                ):
-                                    last_speed_report = now
-                                    elapsed = max(now - started_at, 0.001)
-                                    speed_bps = transferred_bytes / elapsed
-                                emit(
-                                    event(
-                                        DownloadEventType.PROGRESS,
-                                        f"Сегменты: {completed}/{total}",
-                                        stage="segments",
-                                        current=completed,
-                                        total=total,
-                                        speed_bps=speed_bps,
-                                    )
+                                written = await save_segment(
+                                    response,
+                                    temporary,
+                                    offset=byte_range.offset if byte_range else 0,
+                                    length=byte_range.length if byte_range else None,
+                                    is_cancelled=is_cancelled,
+                                    on_chunk=received,
                                 )
-                            return True
-                        except (TimeoutError, aiohttp.ClientError, OSError) as error:
+                        if not written or (is_cancelled and is_cancelled()):
+                            return
+                        os.replace(temporary, path)
+                        published = True
+                    except (TimeoutError, aiohttp.ClientError, OSError) as error:
+                        if attempt == 2:
+                            error_code, summary = _download_error_details(error)
+                            segment_failures[index] = (
+                                error_code,
+                                summary,
+                                urlsplit(resource.url).netloc,
+                            )
+                            return
+                    else:
+                        segment_failures.pop(index, None)
+                        completed += 1
+                        now = _monotonic()
+                        if (
+                            now - last_progress_report >= _PROGRESS_UPDATE_SECONDS
+                            or completed == total
+                        ):
+                            report_progress(now)
+                        return
+                    finally:
+                        if not published:
                             temporary.unlink(missing_ok=True)
-                            if attempt == 2:
-                                error_code, summary = _download_error_details(error)
-                                segment_failures[index] = (
-                                    error_code,
-                                    summary,
-                                    urlsplit(url).netloc,
-                                )
-                                return False
-                            await asyncio.sleep(2**attempt)
-                return False
+                    await asyncio.sleep(2**attempt)
 
-            results = await asyncio.gather(
-                *(download_segment(index, resource) for index, resource in enumerate(resources))
-            )
+            await pool.run(range(total), download_segment, is_cancelled)
             retry_indices = [
                 index
-                for index, success in enumerate(results)
-                if not success
-                and index in segment_failures
-                and segment_failures[index][0] in _TRANSIENT_SEGMENT_ERRORS
+                for index, failure in segment_failures.items()
+                if failure[0] in _TRANSIENT_SEGMENT_ERRORS
             ]
-            if retry_indices and any(results) and not (is_cancelled and is_cancelled()):
+            if retry_indices and completed and not (is_cancelled and is_cancelled()):
                 emit(
                     event(
                         DownloadEventType.LOG,
                         f"Повторяю загрузку {len(retry_indices)} сегментов "
                         "после временного сбоя сервера",
-                        stage="segments",
+                        stage=segment_stage,
                         current=completed,
                         total=total,
                         level="warning",
@@ -947,26 +1036,22 @@ class HlsDownloader:
                         break
                     await asyncio.sleep(0.1)
                 if not (is_cancelled and is_cancelled()):
-                    retried = await asyncio.gather(
-                        *(download_segment(index, resources[index]) for index in retry_indices)
-                    )
-                    for index, success in zip(retry_indices, retried, strict=True):
-                        results[index] = success
+                    await pool.run(retry_indices, download_segment, is_cancelled)
             if is_cancelled and is_cancelled():
                 return HlsDownloadResult(
                     HlsDownloadStatus.CANCELLED,
                     resumed_segments=resumed,
                     total_segments=total,
                 )
-            if not all(results):
-                failed_count = sum(not result for result in results)
+            if segment_failures:
+                failed_count = len(segment_failures)
                 failed_index = min(segment_failures)
                 error_code, summary, source_host = segment_failures[failed_index]
                 emit(
                     event(
                         DownloadEventType.ERROR,
                         f"{summary}: сегмент {failed_index + 1}/{total}; ошибок: {failed_count}",
-                        stage="segments",
+                        stage=segment_stage,
                         current=completed,
                         total=total,
                         level="error",
@@ -980,97 +1065,134 @@ class HlsDownloader:
                     total_segments=total,
                 )
 
+            def prepare() -> MediaProgress:
+                return MediaProgress(
+                    event(
+                        DownloadEventType.PROGRESS,
+                        "Подготовка сегментов",
+                        stage="prepare",
+                        current=0,
+                        total=total,
+                    ),
+                    emit,
+                )
+
+            def assemble() -> MediaProgress:
+                return MediaProgress(
+                    event(
+                        DownloadEventType.PROGRESS,
+                        "Сборка звука" if audio_only else "Сборка видео",
+                        stage="audio_ffmpeg" if audio_only else "ffmpeg",
+                    ),
+                    emit,
+                )
+
+            cancelled = HlsDownloadResult(
+                HlsDownloadStatus.CANCELLED, resumed_segments=resumed, total_segments=total
+            )
             temporary_output = checkpoint / "output.part.mp4"
             fragmented_mp4 = any(resource.role == "init" for resource in resources)
             if decryption_key_hex is not None:
+                progress = assemble()
                 success, error_message = await self._muxer.decrypt_fragments(
                     segment_paths,
                     temporary_output,
                     decryption_key_hex=decryption_key_hex,
                     is_cancelled=is_cancelled,
+                    progress=progress,
                 )
-            elif fragmented_mp4:
-                fragmented_input = checkpoint / "video.fmp4"
-                _write_binary_stream(fragmented_input, segment_paths)
-                success, error_message = await self._muxer.mux(
-                    fragmented_input,
-                    temporary_output,
-                    is_cancelled=is_cancelled,
-                )
+                if (
+                    not success
+                    and not progress.stalled
+                    and _allows_local_decryption_fallback(error_message)
+                ):
+                    encrypted_mp4 = checkpoint / "video.enc.mp4"
+                    if not _write_binary_stream(
+                        encrypted_mp4, segment_paths, prepare(), is_cancelled, normalize=True
+                    ):
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.decrypt_file(
+                        encrypted_mp4,
+                        temporary_output,
+                        decryption_key_hex=decryption_key_hex,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
+                    )
+                    if success:
+                        encrypted_mp4.unlink(missing_ok=True)
             else:
-                concat_list = checkpoint / "segments.ffconcat"
-                _write_concat_list(concat_list, segment_paths)
-                success, error_message = await self._muxer.mux_concat(
-                    concat_list,
-                    temporary_output,
-                    is_cancelled=is_cancelled,
-                )
-            if is_cancelled and is_cancelled():
-                return HlsDownloadResult(
-                    HlsDownloadStatus.CANCELLED,
-                    resumed_segments=resumed,
-                    total_segments=total,
-                )
-            if not success and decryption_key_hex is None and not fragmented_mp4:
-                transport_stream = checkpoint / "video.ts"
-                _write_binary_stream(transport_stream, segment_paths)
-                if is_cancelled and is_cancelled():
-                    return HlsDownloadResult(
-                        HlsDownloadStatus.CANCELLED,
-                        resumed_segments=resumed,
-                        total_segments=total,
+                progress = prepare()
+                success = False
+                error_message = ""
+                if _can_stream(playlist, resources, segment_paths[0]):
+                    if is_cancelled and is_cancelled():
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.mux_fragments(
+                        segment_paths,
+                        temporary_output,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
                     )
-                success, error_message = await self._muxer.mux(
-                    transport_stream,
-                    temporary_output,
-                    is_cancelled=is_cancelled,
-                )
-            elif (
-                not success
-                and decryption_key_hex is not None
-                and _allows_local_decryption_fallback(error_message)
-            ):
-                encrypted_mp4 = checkpoint / "video.enc.mp4"
-                temporary_encrypted = checkpoint / "video.enc.mp4.tmp"
-                with temporary_encrypted.open("wb") as destination:
-                    for segment_path in segment_paths:
-                        destination.write(normalize_empty_saiz(segment_path.read_bytes()))
-                os.replace(temporary_encrypted, encrypted_mp4)
-                success, error_message = await self._muxer.decrypt_file(
-                    encrypted_mp4,
-                    temporary_output,
-                    decryption_key_hex=decryption_key_hex,
-                    is_cancelled=is_cancelled,
-                )
-                if success:
-                    encrypted_mp4.unlink(missing_ok=True)
+                    if success:
+                        success = (
+                            temporary_output.is_file()
+                            and temporary_output.stat().st_size > 0
+                            and _matches_timeline(resources, progress)
+                        )
+                    if not success and not progress.stalled:
+                        if is_cancelled and is_cancelled():
+                            return cancelled
+                        progress = prepare()
+                if not success and not progress.stalled and not fragmented_mp4:
+                    concat_list = checkpoint / "segments.ffconcat"
+                    if not _write_concat_list(
+                        concat_list, segment_paths, progress, is_cancelled, resources=resources
+                    ):
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.mux_concat(
+                        concat_list,
+                        temporary_output,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
+                    )
+                if not success and not progress.stalled:
+                    if is_cancelled and is_cancelled():
+                        return cancelled
+                    if not fragmented_mp4:
+                        progress = prepare()
+                    source = checkpoint / ("video.fmp4" if fragmented_mp4 else "video.ts")
+                    if not _write_binary_stream(source, segment_paths, progress, is_cancelled):
+                        return cancelled
+                    progress = assemble()
+                    success, error_message = await self._muxer.mux(
+                        source,
+                        temporary_output,
+                        is_cancelled=is_cancelled,
+                        progress=progress,
+                    )
             if is_cancelled and is_cancelled():
-                return HlsDownloadResult(
-                    HlsDownloadStatus.CANCELLED,
-                    resumed_segments=resumed,
-                    total_segments=total,
-                )
+                return cancelled
+            if success and (not temporary_output.is_file() or temporary_output.stat().st_size == 0):
+                success, error_message = False, "FFmpeg не создал непустой файл"
             if not success:
-                emit(
-                    event(
-                        DownloadEventType.ERROR,
-                        f"Ошибка FFmpeg: {error_message}",
-                        stage="ffmpeg",
-                        level="error",
-                        error_code="FFMPEG_FAILED",
-                    )
-                )
+                emit(progress.failure(f"Ошибка FFmpeg: {error_message}"))
                 return HlsDownloadResult(
                     HlsDownloadStatus.FAILED,
                     resumed_segments=resumed,
                     total_segments=total,
                 )
+            emit(event(DownloadEventType.PROGRESS, "Сохранение файла", stage="finalizing"))
             fallback = (
                 f"{resolved_height}p"
                 if resolved_height
                 else (f"{requested_quality}p" if requested_quality.isdigit() else "")
             )
             quality = await self.probe_quality(temporary_output, fallback)
+            if is_cancelled and is_cancelled():
+                return cancelled
             final_output = quality_suffixed_path(output_without_suffix, quality)
             os.replace(temporary_output, final_output)
             _reset_checkpoint(checkpoint, output_mp4)

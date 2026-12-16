@@ -47,6 +47,12 @@ class DownloadEvent:
     error_code: str = ""
     source_host: str = ""
     diagnostic_report: str = ""
+    processed_bytes: int | None = None
+    input_bytes: int | None = None
+    media_time_us: int | None = None
+    frame: int | None = None
+    idle_seconds: int | None = None
+    elapsed_seconds: int | None = None
 
     def to_json(self) -> str:
         payload = {"protocol_version": 2, **asdict(self)}
@@ -83,6 +89,12 @@ class DownloadEvent:
             video_total=optional_int("video_total"),
             current=optional_int("current"),
             total=optional_int("total"),
+            processed_bytes=optional_int("processed_bytes"),
+            input_bytes=optional_int("input_bytes"),
+            media_time_us=optional_int("media_time_us"),
+            frame=optional_int("frame"),
+            idle_seconds=optional_int("idle_seconds"),
+            elapsed_seconds=optional_int("elapsed_seconds"),
             downloaded=optional_int("downloaded"),
             already_present=optional_int("already_present"),
             no_video=optional_int("no_video"),

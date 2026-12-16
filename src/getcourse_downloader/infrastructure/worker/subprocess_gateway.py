@@ -29,6 +29,11 @@ _SAFE_STAGES = frozenset(
         "access",
         "authentication",
         "ffmpeg",
+        "prepare",
+        "audio_segments",
+        "audio_ffmpeg",
+        "merge",
+        "finalizing",
         "lesson",
         "network",
         "player",
@@ -57,6 +62,7 @@ _SAFE_ERROR_CODES = frozenset(
         "ENCRYPTED_PLAYLIST_UNSUPPORTED",
         "EXTERNAL_SERVICE_ERROR",
         "FFMPEG_FAILED",
+        "FFMPEG_STALLED",
         "FFMPEG_VERSION_UNSUPPORTED",
         "HLS_KEY_INVALID",
         "HLS_STRUCTURE_INVALID",
@@ -243,6 +249,8 @@ class SubprocessDownloadGateway:
         last_activity_at = time.monotonic()
         waiting_for_authentication = False
         active_lesson_url = ""
+        last_progress: DownloadEvent | None = None
+        stage_started = last_activity_at
         lesson_ordinals = {item.lesson.url: index for index, item in enumerate(request.lessons, 1)}
         event_count, invalid_count, progress_sample_count = 0, 0, 0
         last_progress_at = float("-inf")
@@ -300,7 +308,7 @@ class SubprocessDownloadGateway:
 
             def consume(line: bytes) -> None:
                 nonlocal active_lesson_url, last_activity_at, summary
-                nonlocal waiting_for_authentication
+                nonlocal waiting_for_authentication, last_progress, stage_started
                 nonlocal event_count, invalid_count, last_progress_at, progress_sample_count
                 try:
                     event = DownloadEvent.from_json(line.decode("utf-8"))
@@ -314,7 +322,30 @@ class SubprocessDownloadGateway:
                         invalid_count,
                     )
                     return
-                last_activity_at = time.monotonic()
+                now = time.monotonic()
+                if event.type is DownloadEventType.LESSON_STARTED:
+                    last_progress = None
+                    stage_started = now
+                if event.type in {DownloadEventType.PROGRESS, DownloadEventType.VIDEO_FOUND}:
+                    if last_progress is None or (
+                        event.stage,
+                        event.lesson_url,
+                        event.video_index,
+                    ) != (last_progress.stage, last_progress.lesson_url, last_progress.video_index):
+                        stage_started = now
+                    elif event.type is DownloadEventType.PROGRESS and not any(
+                        (value or 0) > (previous or 0)
+                        for value, previous in (
+                            (event.current, last_progress.current),
+                            (event.processed_bytes, last_progress.processed_bytes),
+                            (event.input_bytes, last_progress.input_bytes),
+                            (event.media_time_us, last_progress.media_time_us),
+                            (event.frame, last_progress.frame),
+                        )
+                    ):
+                        return
+                    last_progress = event
+                last_activity_at = now
                 event_count += 1
                 log_event = True
                 if event.type is DownloadEventType.PROGRESS:
@@ -391,7 +422,6 @@ class SubprocessDownloadGateway:
                             if pending.strip():
                                 consume(pending)
                             pending = b""
-                        continue
                     if process.poll() is not None:
                         for line in (pending + events_stream.read()).splitlines():
                             if line.strip():
@@ -409,6 +439,7 @@ class SubprocessDownloadGateway:
                             process.pid,
                             round((time.monotonic() - last_activity_at) * 1000),
                         )
+                        stopped_at = time.monotonic()
                         self._terminate_process(process, job)
                         summary = self._stalled_summary(
                             request,
@@ -417,9 +448,13 @@ class SubprocessDownloadGateway:
                             failed_titles,
                             active_lesson_url,
                             diagnostic_events,
+                            last_progress=last_progress,
+                            idle_seconds=int(stopped_at - last_activity_at),
+                            elapsed_seconds=int(stopped_at - stage_started),
                         )
                         break
-                    time.sleep(0.05)
+                    if not raw_line:
+                        time.sleep(0.05)
 
             return_code = process.wait()
             if summary is None:
@@ -472,6 +507,10 @@ class SubprocessDownloadGateway:
         failed_titles: list[str],
         active_lesson_url: str,
         diagnostic_events: list[DownloadEvent],
+        *,
+        last_progress: DownloadEvent | None = None,
+        idle_seconds: int | None = None,
+        elapsed_seconds: int | None = None,
     ) -> DownloadSummary:
         pending = [item for item in request.lessons if item.lesson.url not in outcomes]
         active = next(
@@ -483,30 +522,29 @@ class SubprocessDownloadGateway:
         for event in diagnostic_events:
             diagnostics.record(event)
         if active is not None:
-            message = "Загрузка не менялась более 6 минут и была остановлена"
-            error = DownloadEvent(
-                DownloadEventType.ERROR,
-                message=message,
-                stage="worker",
+            if last_progress is None or last_progress.lesson_url != active.lesson.url:
+                last_progress = DownloadEvent(DownloadEventType.PROGRESS, stage="worker")
+            error = replace(
+                last_progress,
+                type=DownloadEventType.ERROR,
+                message="Загрузка не менялась более 6 минут и была остановлена",
+                stage=last_progress.stage if last_progress.stage in _SAFE_STAGES else "worker",
                 lesson=active.lesson.title,
                 lesson_url=active.lesson.url,
                 course_path=active.course_path,
                 level="error",
                 error_code="DOWNLOAD_STALLED",
+                idle_seconds=idle_seconds,
+                elapsed_seconds=elapsed_seconds,
             )
             report = diagnostics.record(error)
             if report is not None:
                 error = replace(error, diagnostic_report=str(report))
             on_event(error)
-            failed = DownloadEvent(
-                DownloadEventType.LESSON_FAILED,
+            failed = replace(
+                error,
+                type=DownloadEventType.LESSON_FAILED,
                 message=f"Не удалось скачать: {active.lesson.title}",
-                stage="worker",
-                lesson=active.lesson.title,
-                lesson_url=active.lesson.url,
-                course_path=active.course_path,
-                level="error",
-                error_code="DOWNLOAD_STALLED",
             )
             report = diagnostics.record(failed)
             if report is not None:

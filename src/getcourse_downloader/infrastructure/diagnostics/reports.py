@@ -119,6 +119,18 @@ class DownloadDiagnostics:
             "lesson": event.lesson,
             "lesson_url": _without_query(event.lesson_url),
             "progress": {"current": event.current, "total": event.total},
+            **{
+                name: value
+                for name, value in (
+                    ("processed_bytes", event.processed_bytes),
+                    ("input_bytes", event.input_bytes),
+                    ("media_time_us", event.media_time_us),
+                    ("frame", event.frame),
+                    ("elapsed_seconds", event.elapsed_seconds),
+                    ("idle_seconds", event.idle_seconds),
+                )
+                if value is not None
+            },
             "quality": event.quality,
             "source_host": source_host,
             "stage": event.stage,

@@ -89,8 +89,12 @@ def _probe(muxer: FfmpegMuxer, path: Path) -> dict:
 
 @pytest.mark.parametrize("transient_outage", [False, True])
 def test_fmp4_hls_downloads_and_merges_real_video_and_audio(
-    media_tools, tmp_path, transient_outage
+    media_tools, tmp_path, transient_outage, monkeypatch
 ):
+    async def unexpected_intermediate(*args, **kwargs):
+        pytest.fail("Continuous fMP4 should stream directly to FFmpeg")
+
+    monkeypatch.setattr(media_tools, "mux", unexpected_intermediate)
     for kind in ("video", "audio"):
         _generate_fmp4_hls(media_tools, tmp_path / kind, kind)
     payloads = {
@@ -157,7 +161,9 @@ def test_fmp4_hls_downloads_and_merges_real_video_and_audio(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("operation", ["mux", "mux_concat", "decrypt_file", "decrypt_fragments"])
+@pytest.mark.parametrize(
+    "operation", ["mux", "mux_concat", "mux_fragments", "decrypt_file", "decrypt_fragments"]
+)
 def test_ffmpeg_rejects_init_without_media_packets(media_tools, tmp_path, operation):
     _generate_fmp4_hls(media_tools, tmp_path / "video", "video")
     init = tmp_path / "video" / "init.mp4"
@@ -168,6 +174,8 @@ def test_ffmpeg_rejects_init_without_media_packets(media_tools, tmp_path, operat
             listing = tmp_path / "init.ffconcat"
             _write_concat_list(listing, [init])
             return await media_tools.mux_concat(listing, destination)
+        if operation == "mux_fragments":
+            return await media_tools.mux_fragments([init], destination)
         if operation == "decrypt_file":
             return await media_tools.decrypt_file(init, destination, decryption_key_hex="00" * 16)
         if operation == "decrypt_fragments":

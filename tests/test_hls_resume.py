@@ -19,10 +19,14 @@ from getcourse_downloader.infrastructure.media.hls import (
     parse_media_resources,
     parse_session_key,
 )
+from getcourse_downloader.infrastructure.media.segment_transfer import SegmentPool
 
 
 class _Response:
     def __init__(self, *, text: str = "", content: bytes = b"", error: Exception | None = None):
+        self.status = 200
+        self.headers = {}
+        self.content = self
         self._text = text
         self._content = content
         self._error = error
@@ -39,6 +43,10 @@ class _Response:
 
     async def text(self) -> str:
         return self._text
+
+    async def iter_chunked(self, size):
+        for offset in range(0, len(self._content), size):
+            yield self._content[offset : offset + size]
 
     async def read(self) -> bytes:
         return self._content
@@ -179,6 +187,7 @@ class _Muxer:
         destination: Path,
         *,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.concat_sources.append(source)
@@ -198,6 +207,7 @@ class _Muxer:
         destination: Path,
         *,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.mux_sources.append(source)
@@ -213,6 +223,7 @@ class _Muxer:
         *,
         decryption_key_hex: str,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del is_cancelled
         self.decrypt_sources = list(sources)
@@ -230,6 +241,7 @@ class _Muxer:
         *,
         decryption_key_hex: str,
         is_cancelled=None,
+        progress=None,
     ) -> tuple[bool, str]:
         del decryption_key_hex, is_cancelled
         self.decrypt_file_sources.append(source.read_bytes())
@@ -495,7 +507,10 @@ def test_kinescope_ranges_send_exact_inclusive_http_headers(tmp_path):
             if url == key_url:
                 return _Response(content=b"ml1C_JjWlcjeDEo=")
             ranges = {"bytes=0-3": b"init", "bytes=4-8": b"media"}
-            return _Response(content=ranges[headers["Range"]])
+            response = _Response(content=ranges[headers["Range"]])
+            response.status = 206
+            response.headers["Content-Range"] = "bytes " + headers["Range"].split("=")[1] + "/9"
+            return response
 
     muxer = _Muxer()
     downloader = HlsDownloader(
@@ -1325,5 +1340,98 @@ def test_average_speed_is_reported_every_three_seconds_and_on_completion(
     )
 
     assert result.status is HlsDownloadStatus.DOWNLOADED
-    speeds = [event.speed_bps for event in events if event.type is DownloadEventType.PROGRESS]
+    speeds = [
+        event.speed_bps
+        for event in events
+        if event.type is DownloadEventType.PROGRESS and event.stage == "segments"
+    ]
+    assert [event.stage for event in events[-4:]] == ["prepare", "prepare", "ffmpeg", "finalizing"]
     assert speeds == [None, None, 100.0, 100.0]
+
+
+@pytest.mark.parametrize("discontinuity", [False, True])
+def test_ts_retries_broken_timeline_with_manifest_durations(tmp_path, discontinuity):
+    class TimestampMuxer(_Muxer):
+        pipe_calls = 0
+
+        async def mux_fragments(self, sources, destination, *, progress, **kwargs):
+            self.pipe_calls += 1
+            progress.advance(media_time_us=60_000_000)
+            destination.write_bytes(b"bad timeline")
+            return True, ""
+
+        async def mux_concat(self, source, destination, **kwargs):
+            durations = [
+                line
+                for line in source.read_text(encoding="utf-8").splitlines()
+                if line.startswith("duration ")
+            ]
+            assert durations == ["duration 1.250000", "duration 2.500000"]
+            return await super().mux_concat(source, destination, **kwargs)
+
+    muxer = TimestampMuxer()
+    split = "#EXT-X-DISCONTINUITY\n" if discontinuity else ""
+    playlist = f"#EXTM3U\n#EXTINF:1.25,\na.ts\n{split}#EXTINF:2.5,\nb.ts\n"
+    packet = b"\x47" + bytes(187)
+    responses = {
+        "https://cdn.example/main.m3u8": _Response(text=playlist),
+        "https://cdn.example/a.ts": _Response(content=packet * 3),
+        "https://cdn.example/b.ts": _Response(content=packet * 4),
+    }
+    result, _ = _run(
+        _downloader(responses, [], muxer=muxer), "https://cdn.example/main.m3u8", tmp_path / "Clip"
+    )
+    assert result.output_path.read_bytes() == packet * 7
+    assert muxer.pipe_calls == (0 if discontinuity else 1)
+    assert len(muxer.concat_sources) == 1
+
+
+def test_partial_segment_is_discarded_before_retry(monkeypatch, tmp_path):
+    class InterruptedResponse(_Response):
+        attempts = 0
+
+        async def iter_chunked(self, size):
+            self.attempts += 1
+            if self.attempts == 1:
+                yield b"partial"
+                raise aiohttp.ClientPayloadError("interrupted")
+            yield b"complete"
+
+    async def no_delay(_):
+        pass
+
+    monkeypatch.setattr(hls_module.asyncio, "sleep", no_delay)
+    segment = InterruptedResponse()
+    responses = {
+        "https://cdn.example/main.m3u8": _Response(text="#EXTM3U\n#EXTINF:1,\na.ts\n"),
+        "https://cdn.example/a.ts": segment,
+    }
+    result, _ = _run(_downloader(responses, []), "https://cdn.example/main.m3u8", tmp_path / "Clip")
+    assert segment.attempts == 2
+    assert result.output_path.read_bytes() == b"complete"
+
+
+def test_segment_pool_limits_concurrency_after_rate_limit_and_recovers():
+    async def scenario():
+        pool = SegmentPool(4)
+        with pytest.raises(aiohttp.ClientResponseError):
+            async with pool.request():
+                raise aiohttp.ClientResponseError(request_info=None, history=(), status=429)
+        assert pool.limit == 2
+        seen = set()
+        active = 0
+
+        async def download(index):
+            nonlocal active
+            async with pool.request():
+                active += 1
+                assert active <= pool.limit
+                await asyncio.sleep(0)
+                seen.add(index)
+                active -= 1
+
+        await pool.run(range(50), download, None)
+        assert seen == set(range(50))
+        assert pool.limit == 4
+
+    asyncio.run(scenario())
