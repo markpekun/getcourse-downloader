@@ -1,10 +1,12 @@
 import re
 from html import unescape
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 MASTER_PLAYLIST_PATH = "/api/playlist/master/"
 MEDIA_PLAYLIST_PATH = "/api/playlist/media/"
+VK_PLAYER_HOSTS = ("vkvideo.ru", "vk.com", "vk.ru")
+VK_API_HOSTS = {f"api.{host}" for host in VK_PLAYER_HOSTS}
 VIDEO_PLAYER_SELECTOR = ", ".join(
     (
         "iframe.vhi-iframe",
@@ -12,9 +14,57 @@ VIDEO_PLAYER_SELECTOR = ", ".join(
         "iframe[src*='rutube.ru/play/embed/']",
         "iframe[src*='kinescope.io/embed/']",
         "iframe[src*='player.vimeo.com/video/']",
+        *(f"iframe[src*='//{host}/video_ext.php']" for host in VK_PLAYER_HOSTS),
+        *(f"iframe[src*='//www.{host}/video_ext.php']" for host in VK_PLAYER_HOSTS),
         "iframe[src*='/sign-player/']",
     )
 )
+
+
+def is_vk_embed_response(url: str) -> bool:
+    parts = urlsplit(url)
+    return (
+        parts.scheme == "https"
+        and parts.hostname in VK_API_HOSTS
+        and parts.path == "/method/video.getEmbed"
+    )
+
+
+def vk_playlist_urls(payload: Any, frame_url: str) -> list[str]:
+    """Use only the current VK embed's full recording, never trailers or ads."""
+    frame = urlsplit(frame_url)
+    if (
+        frame.scheme != "https"
+        or (frame.hostname or "").removeprefix("www.") not in VK_PLAYER_HOSTS
+        or frame.path != "/video_ext.php"
+    ):
+        return []
+    response = payload.get("response") if isinstance(payload, dict) else None
+    video = response.get("video") if isinstance(response, dict) else None
+    if not isinstance(video, dict) or not isinstance(video.get("files"), dict):
+        return []
+    query = parse_qs(frame.query)
+    if query.get("id") != [str(video.get("id"))] or query.get("oid") != [
+        str(video.get("owner_id"))
+    ]:
+        return []
+    urls: list[str] = []
+    for key in ("hls", "hls_fmp4"):
+        url = video["files"].get(key)
+        if not isinstance(url, str) or url in urls:
+            continue
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        if (
+            parts.scheme == "https"
+            and parts.hostname
+            and parts.username is None
+            and parts.hostname.endswith((".okcdn.ru", ".vkuser.net", ".vkvideo.ru", ".vk.com"))
+        ):
+            urls.append(url)
+    return urls
 
 
 def frame_lineage_ids(frame: Any) -> tuple[int, ...]:

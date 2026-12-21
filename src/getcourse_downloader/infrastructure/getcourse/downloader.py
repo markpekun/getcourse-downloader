@@ -88,6 +88,7 @@ class _Playlist:
     audio_url: str = ""
     height: int = 0
     frame_ids: tuple[int, ...] = ()
+    user_agent: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,7 +604,11 @@ class PlaywrightDownloadGateway:
                 if previous is not None:
                     frame_ids = tuple(set(previous.frame_ids + frame_ids))
                 playlists[master.url] = _Playlist(
-                    master.url, master.text, master.referer_url, frame_ids=frame_ids
+                    master.url,
+                    master.text,
+                    master.referer_url,
+                    frame_ids=frame_ids,
+                    user_agent=master.user_agent,
                 )
                 last_playlist_at = time.monotonic()
 
@@ -645,11 +650,14 @@ class PlaywrightDownloadGateway:
                 previous = playlists.get(url)
                 if previous is not None:
                     frame_ids = tuple(set(previous.frame_ids + frame_ids))
-                playlists[url] = _Playlist(url, text, referer_url, frame_ids=frame_ids)
+                    playlists[url] = replace(previous, frame_ids=frame_ids)
+                else:
+                    playlists[url] = _Playlist(url, text, referer_url, frame_ids=frame_ids)
                 last_playlist_at = time.monotonic()
 
         def schedule_response(response) -> None:
             nonlocal document_status
+            configured_players.observe_response(response)
             request = getattr(response, "request", None)
             if (
                 request is not None
@@ -830,7 +838,7 @@ class PlaywrightDownloadGateway:
                     return _LessonResult(_LessonStatus.FAILED)
                 return _LessonResult(_LessonStatus.NO_VIDEO)
 
-            # A known sign-player owns one video. Its confirmed master replaces
+            # A configured player owns one video. Its confirmed master replaces
             # captured renditions/CDN alternatives from that same iframe only.
             playlists = {
                 url: playlist
@@ -890,6 +898,7 @@ class PlaywrightDownloadGateway:
                     emit,
                     lesson_url=item.lesson.url,
                     referer_url=playlist.referer_url,
+                    user_agent=playlist.user_agent,
                     course_path=item.course_path,
                     requested_quality=quality,
                     selected_height=playlist.height,
@@ -920,6 +929,7 @@ class PlaywrightDownloadGateway:
                     audio_only=True,
                     lesson_url=item.lesson.url,
                     referer_url=playlist.referer_url,
+                    user_agent=playlist.user_agent,
                     course_path=item.course_path,
                     requested_quality=quality,
                     video_index=video_index,
@@ -1032,6 +1042,7 @@ class PlaywrightDownloadGateway:
                         session_key,
                         selected_variant.audio_url,
                         selected_variant.height,
+                        user_agent=playlist.user_agent,
                     ),
                 )
 
@@ -1045,7 +1056,9 @@ class PlaywrightDownloadGateway:
             if selected_url:
                 selected.setdefault(
                     playlist_identity(selected_url),
-                    _Playlist(selected_url, "", playlist.referer_url),
+                    _Playlist(
+                        selected_url, "", playlist.referer_url, user_agent=playlist.user_agent
+                    ),
                 )
         return [selected[key] for key in sorted(selected)]
 

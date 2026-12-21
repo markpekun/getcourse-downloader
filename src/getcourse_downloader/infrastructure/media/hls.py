@@ -670,6 +670,7 @@ class HlsDownloader:
         *,
         lesson_url: str = "",
         referer_url: str = "",
+        user_agent: str = "",
         course_path: tuple[str, ...] = (),
         requested_quality: str = "auto",
         selected_height: int = 0,
@@ -727,7 +728,8 @@ class HlsDownloader:
         parts = urlsplit(playlist_url)
         request_referer = referer_url or lesson_url or f"{parts.scheme}://{parts.netloc}/"
         headers = {
-            "User-Agent": (
+            "User-Agent": user_agent
+            or (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
             ),

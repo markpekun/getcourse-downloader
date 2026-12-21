@@ -531,6 +531,68 @@ def test_video_check_deadline_does_not_limit_media_download(monkeypatch, tmp_pat
     assert not any(event.type is DownloadEventType.ERROR for event in events)
 
 
+def test_vk_embed_uses_full_recording_and_preserves_browser_headers(monkeypatch, tmp_path):
+    monkeypatch.setattr(downloader_module, "PLAYLIST_WAIT_SECONDS", 0.0)
+    page = _DelayedPlaylistPage(missing=True)
+    frame = _PlayerFrame(1)
+    frame.url = "https://vkvideo.ru/video_ext.php?oid=-111&id=222"
+    page.frames = [frame]
+    master = "https://fixture.okcdn.ru/master?sig=example"
+
+    async def payload():
+        return {
+            "response": {
+                "video": {
+                    "id": 222,
+                    "owner_id": -111,
+                    "trailer": {"hls": "https://fixture.okcdn.ru/preview"},
+                    "files": {"hls": master, "dash_sep": "https://fixture.okcdn.ru/manifest"},
+                }
+            }
+        }
+
+    async def evaluate(_script, request):
+        assert request["url"] == master
+        assert request["credentials"] == "omit"
+        return {
+            "status": 200,
+            "url": master,
+            "userAgent": "ExampleBrowser/1",
+            "text": (
+                "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nlarge\n"
+                "#EXT-X-STREAM-INF:RESOLUTION=640x360\nsmall?sig=sample\n"
+            ),
+        }
+
+    frame.evaluate = evaluate
+
+    async def goto(url, **_):
+        page.url = url
+        for handler in page._handlers:
+            handler(
+                SimpleNamespace(
+                    url="https://api.vk.ru/method/video.getEmbed?v=1",
+                    request=SimpleNamespace(frame=frame),
+                    status=200,
+                    json=payload,
+                )
+            )
+
+    page.goto = goto
+    hls = _RecordingHls()
+    result = asyncio.run(
+        PlaywrightDownloadGateway(None, hls)._download_lesson(
+            _Browser(page), _item(), tmp_path / "Recording", "360", lambda _: None
+        )
+    )
+    assert result.status.value == "downloaded"
+    [(url, options)] = hls.calls
+    assert url == "https://fixture.okcdn.ru/small?sig=sample"
+    assert options["selected_height"] == 360
+    assert options["referer_url"] == "https://vkvideo.ru/"
+    assert options["user_agent"] == "ExampleBrowser/1"
+
+
 def test_configured_players_prepare_once_and_use_existing_master_quality_selection(
     monkeypatch, tmp_path
 ):

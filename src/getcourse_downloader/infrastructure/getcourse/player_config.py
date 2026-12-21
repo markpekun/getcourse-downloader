@@ -9,7 +9,11 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
-from getcourse_downloader.infrastructure.getcourse.video_signals import frame_lineage_ids
+from getcourse_downloader.infrastructure.getcourse.video_signals import (
+    frame_lineage_ids,
+    is_vk_embed_response,
+    vk_playlist_urls,
+)
 from getcourse_downloader.infrastructure.media.hls import is_hls_master_playlist
 
 PLAYER_PREPARATION_SECONDS = 120.0
@@ -29,14 +33,15 @@ _READ_CONFIG = """() => {
     };
 }"""
 
-_FETCH = """async ({url, method, timeoutMs}) => {
+_FETCH = """async ({url, method, timeoutMs, credentials}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const response = await fetch(url, {
-            method, credentials: 'include', signal: controller.signal
+            method, credentials, signal: controller.signal
         });
-        return {status: response.status, url: response.url, text: await response.text()};
+        return {status: response.status, url: response.url, text: await response.text(),
+                userAgent: navigator.userAgent};
     } finally {
         clearTimeout(timer);
     }
@@ -49,6 +54,7 @@ class PlayerMaster:
     text: str
     referer_url: str
     frame_ids: tuple[int, ...]
+    user_agent: str = ""
 
 
 class PlayerConfigError(RuntimeError):
@@ -75,7 +81,7 @@ def _http_url(value: Any, base: str) -> str:
 
 
 class GetCoursePlayerResolver:
-    """Resolve known sign-player configs without clicks, playback or minified JS internals."""
+    """Resolve GetCourse configs and VK embed responses for the current lesson."""
 
     def __init__(
         self,
@@ -101,6 +107,30 @@ class GetCoursePlayerResolver:
             if "/sign-player/" not in urlsplit(frame.url).path or not hasattr(frame, "evaluate"):
                 continue
             self._tasks[frame_id] = asyncio.create_task(self._resolve(frame))
+
+    def observe_response(self, response: Any) -> None:
+        if not is_vk_embed_response(response.url) or response.status != 200:
+            return
+        try:
+            frame = response.request.frame
+        except PlaywrightError:
+            return
+        frame_id = id(frame)
+        if frame_id not in self._tasks and frame_id not in self._finished:
+            self._tasks[frame_id] = asyncio.create_task(self._resolve_vk(frame, response))
+
+    async def _resolve_vk(self, frame: Any, response: Any) -> PlayerMaster | None:
+        self._check_cancelled()
+        try:
+            payload = await asyncio.wait_for(response.json(), PLAYER_REQUEST_SECONDS)
+        except (ValueError, PlaywrightError, TimeoutError):
+            return None
+        urls = vk_playlist_urls(payload, frame.url)
+        if not urls:
+            return None
+        # Send only the player origin to the CDN, without the embed's query.
+        origin = f"https://{urlsplit(frame.url).hostname}/"
+        return await self._master(frame, urls, vk_origin=origin)
 
     def collect(self) -> list[PlayerMaster]:
         masters = []
@@ -174,7 +204,9 @@ class GetCoursePlayerResolver:
             code, message, id(frame), urlsplit(url or frame.url).hostname or ""
         )
 
-    async def _request(self, frame: Any, url: str, method: str) -> dict[str, Any]:
+    async def _request(
+        self, frame: Any, url: str, method: str, *, credentials: str = "include"
+    ) -> dict[str, Any]:
         self._check_cancelled()
         try:
             async with self._requests:
@@ -185,6 +217,7 @@ class GetCoursePlayerResolver:
                         {
                             "url": url,
                             "method": method,
+                            "credentials": credentials,
                             "timeoutMs": int(PLAYER_REQUEST_SECONDS * 1000),
                         },
                     ),
@@ -238,11 +271,13 @@ class GetCoursePlayerResolver:
             if await self._ready(frame, ready_url):
                 return
 
-    async def _master(self, frame: Any, urls: list[str]) -> PlayerMaster:
+    async def _master(self, frame: Any, urls: list[str], *, vk_origin: str = "") -> PlayerMaster:
         last_error: PlayerConfigError | None = None
         for url in urls:
             try:
-                response = await self._request(frame, url, "GET")
+                response = await self._request(
+                    frame, url, "GET", credentials="omit" if vk_origin else "include"
+                )
                 text = response.get("text")
                 if not isinstance(text, str) or not is_hls_master_playlist(text):
                     raise self._error(
@@ -254,8 +289,9 @@ class GetCoursePlayerResolver:
                 return PlayerMaster(
                     _http_url(response.get("url"), url) or url,
                     text,
-                    frame.url,
+                    vk_origin or frame.url,
                     frame_lineage_ids(frame),
+                    response.get("userAgent", "") if vk_origin else "",
                 )
             except PlayerConfigError as error:
                 if error.code == "PLAYER_ACCESS_DENIED":
