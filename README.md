@@ -13,9 +13,7 @@
 </h4>
 
 
-> [!WARNING]
-> **Известный баг:** в текущей версии в некоторых случаях не запускается Firefox.
-> Фикс планируется в ближайшие пару дней, если все ОК.
+
 
 <p align="center">
   <a href="https://github.com/markpekun/getcourse-downloader/releases/latest">
