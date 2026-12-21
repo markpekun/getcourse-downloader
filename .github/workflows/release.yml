@@ -47,7 +47,12 @@ jobs:
       - name: Build application
         shell: pwsh
         run: |
-          $Version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.0.0" }
+          $Version = uv run --no-sync python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Cannot read project version" }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $Version -ne $env:GITHUB_REF_NAME.TrimStart("v")) {
+            throw "Project version does not match the release tag"
+          }
+          "GCD_VERSION=$Version" >> $env:GITHUB_ENV
           $NumericVersion = $Version -replace "-.*$", ""
           if ($NumericVersion -notmatch '^\d+(\.\d+){0,3}$') { throw "Invalid release version: $Version" }
           $Parts = (($NumericVersion -split '\.') + @("0", "0", "0", "0"))[0..3]
@@ -124,9 +129,11 @@ jobs:
           if ($Process.ExitCode -ne 0) { throw "Extracted Windows archive self-test failed ($($Process.ExitCode))" }
           $Result = Get-Content -LiteralPath $Report -Raw | ConvertFrom-Json
           if ($Result.status -ne "ok" -or -not $Result.frozen) { throw "Invalid packaged self-test report" }
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $Expected = "${{ github.ref_name }}".TrimStart("v")
-            if ($Result.version -ne $Expected) { throw "Packaged version does not match the release tag" }
+          if ($Result.version -ne $env:GCD_VERSION) { throw "Packaged version does not match the project version" }
+          "# GetCourse Video Downloader $env:GCD_VERSION" >> $env:GITHUB_STEP_SUMMARY
+          $Notes = "docs/RELEASE_NOTES_$env:GCD_VERSION.md"
+          if (Test-Path -LiteralPath $Notes) {
+            Get-Content -LiteralPath $Notes -Raw -Encoding utf8 >> $env:GITHUB_STEP_SUMMARY
           }
 
       - name: Upload release artifacts
