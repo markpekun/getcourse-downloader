@@ -15,11 +15,11 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 
 if (-not $SkipSync) {
-    Write-Host "[1/7] Синхронизирую зависимости из uv.lock..."
+    Write-Host "[1/6] Синхронизирую зависимости из uv.lock..."
     uv sync --locked --no-default-groups --group build
     if ($LASTEXITCODE -ne 0) { throw "uv sync завершился с ошибкой ($LASTEXITCODE)" }
 } else {
-    Write-Host "[1/7] Синхронизация зависимостей пропущена."
+    Write-Host "[1/6] Синхронизация зависимостей пропущена."
 }
 
 $VersionLine = Select-String -Path (Join-Path $Root "pyproject.toml") -Pattern '^version = "(.+)"$'
@@ -39,7 +39,7 @@ $AppName = "GetCourseVideoDownloader"
 $Resources = Join-Path $Root "resources"
 New-Item -ItemType Directory -Force -Path $Resources | Out-Null
 
-Write-Host "[2/7] Проверяю FFmpeg..."
+Write-Host "[2/6] Проверяю FFmpeg..."
 $FfmpegExe = Join-Path $Resources "ffmpeg.exe"
 $FfprobeExe = Join-Path $Resources "ffprobe.exe"
 if (-not (Test-Path -LiteralPath $FfmpegExe) -or -not (Test-Path -LiteralPath $FfprobeExe)) {
@@ -68,24 +68,7 @@ if (-not (Test-Path -LiteralPath $FfmpegExe) -or -not (Test-Path -LiteralPath $F
     }
 }
 
-Write-Host "[3/7] Проверяю Firefox для Playwright..."
-$PlaywrightDestination = Join-Path $Resources "ms-playwright"
-$PreviousBrowserPath = $env:PLAYWRIGHT_BROWSERS_PATH
-try {
-    $env:PLAYWRIGHT_BROWSERS_PATH = $PlaywrightDestination
-    uv run --no-sync playwright install firefox
-    if ($LASTEXITCODE -ne 0) { throw "Playwright не смог установить Firefox" }
-
-    Write-Host "[4/7] Проверяю совместимую версию браузера в resources..."
-    $FirefoxExecutable = uv run --no-sync python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.firefox.executable_path); p.stop()"
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $FirefoxExecutable -PathType Leaf)) {
-        throw "Совместимый Firefox Playwright отсутствует в resources после установки"
-    }
-} finally {
-    $env:PLAYWRIGHT_BROWSERS_PATH = $PreviousBrowserPath
-}
-
-Write-Host "[5/7] Собираю Windows-приложение..."
+Write-Host "[3/6] Собираю Windows-приложение..."
 uv run --no-sync flet pack main.py -y -D -n $AppName `
     --product-name "GetCourse Video Downloader" `
     --file-description "Загрузка видео с GetCourse" `
@@ -95,9 +78,11 @@ uv run --no-sync flet pack main.py -y -D -n $AppName `
 if ($LASTEXITCODE -ne 0) { throw "flet pack завершился с ошибкой ($LASTEXITCODE)" }
 
 $DistApp = Join-Path $Root "dist\$AppName"
-Copy-Item -LiteralPath $Resources -Destination $DistApp -Recurse -Force
+Write-Host "[4/6] Упаковываю и проверяю Playwright, Firefox и FFmpeg..."
+uv run --no-sync python package_resources.py $DistApp
+if ($LASTEXITCODE -ne 0) { throw "Не удалось подготовить ресурсы приложения" }
 
-Write-Host "[6/7] Проверяю worker внутри EXE..."
+Write-Host "[5/6] Проверяю worker внутри EXE..."
 $Executable = Join-Path $DistApp "$AppName.exe"
 $WorkerSmokeTest = Start-Process -FilePath $Executable `
     -ArgumentList "--download-worker", "--help" `
@@ -106,7 +91,7 @@ if ($WorkerSmokeTest.ExitCode -ne 0) {
     throw "Собранный EXE не прошёл worker smoke-test ($($WorkerSmokeTest.ExitCode))"
 }
 
-Write-Host "[7/7] Создаю архив и SHA-256..."
+Write-Host "[6/6] Создаю архив и SHA-256..."
 $ZipPath = Join-Path $Root "dist\$AppName-win-x64.zip"
 if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
 Compress-Archive -LiteralPath $DistApp -DestinationPath $ZipPath -CompressionLevel Optimal

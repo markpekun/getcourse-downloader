@@ -32,9 +32,6 @@ jobs:
           uv python install 3.13
           uv sync --locked --no-default-groups --group build --python 3.13
 
-      - name: Install Playwright Firefox
-        run: uv run --no-sync playwright install firefox
-
       - name: Download FFmpeg
         shell: pwsh
         run: |
@@ -46,14 +43,6 @@ jobs:
           if (-not $Ffmpeg -or -not $Ffprobe) { throw "ffmpeg.exe or ffprobe.exe not found" }
           Copy-Item $Ffmpeg.FullName "resources\ffmpeg.exe" -Force
           Copy-Item $Ffprobe.FullName "resources\ffprobe.exe" -Force
-
-      - name: Copy Playwright browser
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "resources\ms-playwright" | Out-Null
-          Get-ChildItem "$env:LOCALAPPDATA\ms-playwright" -Directory -Filter "firefox-*" | ForEach-Object {
-            Copy-Item $_.FullName "resources\ms-playwright" -Recurse -Force
-          }
 
       - name: Build application
         shell: pwsh
@@ -69,7 +58,9 @@ jobs:
             --product-version $Version `
             --file-version ($Parts -join ".")
           if ($LASTEXITCODE -ne 0) { throw "flet pack failed" }
-          Copy-Item resources "dist\GetCourseVideoDownloader" -Recurse -Force
+
+      - name: Package Playwright Firefox and media tools
+        run: uv run --no-sync python package_resources.py dist/GetCourseVideoDownloader
 
       - name: Smoke-test packaged worker
         shell: pwsh
@@ -121,6 +112,11 @@ jobs:
           $Extracted = Join-Path $env:RUNNER_TEMP "gcd-release-smoke"
           Expand-Archive -LiteralPath "dist\GetCourseVideoDownloader-win-x64.zip" -DestinationPath $Extracted -Force
           $Exe = Join-Path $Extracted "GetCourseVideoDownloader\GetCourseVideoDownloader.exe"
+          $Browsers = Join-Path $Extracted "GetCourseVideoDownloader\resources\ms-playwright"
+          if (Get-ChildItem -LiteralPath $Browsers -Recurse -Filter DEPENDENCIES_VALIDATED) {
+            throw "Archive contains cached Playwright host validation results"
+          }
+          Remove-Item Env:PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS -ErrorAction SilentlyContinue
           $Report = Join-Path $env:RUNNER_TEMP "gcd-release-smoke-report.json"
           $Process = Start-Process -FilePath $Exe `
             -ArgumentList "--self-test", "--report", ('"' + $Report + '"') `
