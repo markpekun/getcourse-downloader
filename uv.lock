@@ -633,6 +633,7 @@ version = "0.5.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "certifi" },
     { name = "flet" },
     { name = "flet-desktop", marker = "sys_platform == 'win32'" },
     { name = "platformdirs" },
@@ -655,6 +656,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14,<4" },
+    { name = "certifi", specifier = ">=2026.7.22" },
     { name = "flet", specifier = ">=0.85,<0.86" },
     { name = "flet-desktop", marker = "sys_platform == 'win32'", specifier = ">=0.85,<0.86" },
     { name = "platformdirs", specifier = ">=4.3,<5" },

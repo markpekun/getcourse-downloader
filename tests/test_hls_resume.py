@@ -1174,6 +1174,64 @@ def test_segment_certificate_failure_survives_worker_serialization_and_report(
     assert "raw-certificate-message" not in report_text
 
 
+@pytest.mark.parametrize(
+    ("verify_code", "fallback_succeeds"), [(10, True), (10, False), (62, False)]
+)
+def test_hls_uses_verified_public_roots_for_cdn_certificate_expiry(
+    tmp_path, monkeypatch, verify_code, fallback_succeeds
+):
+    monkeypatch.setattr(hls_module, "_GETCOURSE_CDN_SUFFIX", ".media.example")
+    playlist_url = "https://school.example/stream.m3u8"
+    segment_urls = ["https://edge.media.example/one.ts", "https://edge.media.example/two.ts"]
+    certificate_error = ssl.SSLCertVerificationError("synthetic certificate failure")
+    certificate_error.verify_code = verify_code
+    error = aiohttp.ClientConnectorCertificateError(
+        SimpleNamespace(host="edge.media.example", port=443, is_ssl=True),
+        certificate_error,
+    )
+    requests = []
+
+    class CdnResponse(_Response):
+        async def __aenter__(self):
+            if self._error is not None:
+                raise self._error
+            return self
+
+    class CdnSession(_Session):
+        def get(self, url, *, ssl=None, **_):
+            if url == playlist_url:
+                return _Response(
+                    text="#EXTM3U\n"
+                    + "".join(f"#EXTINF:1,\n{segment}\n" for segment in segment_urls)
+                )
+            requests.append((url, ssl))
+            if ssl is None or not fallback_succeeds:
+                return CdnResponse(error=error)
+            return CdnResponse(content=b"synthetic segment")
+
+    downloader = HlsDownloader(
+        _Muxer(),  # type: ignore[arg-type]
+        concurrency=1,
+        session_factory=lambda **kwargs: CdnSession({}, [], **kwargs),
+    )
+    result, events = _run(downloader, playlist_url, tmp_path / "Lesson")
+    recovery_events = [event for event in events if event.error_code == "TLS_CERTIFI_RECOVERED"]
+    if fallback_succeeds:
+        assert result.status is HlsDownloadStatus.DOWNLOADED
+        assert len(recovery_events) == 1
+        assert len(requests) == 3
+        assert requests[0] == (segment_urls[0], None)
+        context = requests[1][1]
+        assert context.check_hostname
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert requests[1:] == [(segment_urls[0], context), (segment_urls[1], context)]
+    else:
+        assert result.status is HlsDownloadStatus.FAILED
+        assert not recovery_events
+        assert events[-1].tls_verify_code == verify_code
+        assert any(context is not None for _, context in requests) == (verify_code == 10)
+
+
 def test_unknown_playlist_failure_is_not_misreported_as_segment_failure(tmp_path):
     playlist_url = "https://cdn.example/master.m3u8?sign=secret"
     responses = {playlist_url: _Response(error=OSError("connection reset"))}

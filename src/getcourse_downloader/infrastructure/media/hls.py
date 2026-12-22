@@ -6,15 +6,19 @@ import json
 import os
 import re
 import shutil
+import ssl
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
+import certifi
 
 from getcourse_downloader.application.ports.download import EventHandler
 from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
@@ -72,6 +76,13 @@ _TLS_VERIFY_REASONS = {
     62: "сертификат не соответствует имени сервера",
     64: "сертификат не соответствует IP-адресу сервера",
 }
+_TLS_CERTIFICATE_EXPIRED = 10
+_GETCOURSE_CDN_SUFFIX = ".vhcdn.com"
+
+
+@cache
+def _public_ca_context() -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,8 +790,45 @@ class HlsDownloader:
         )
 
         async with self._session_factory(headers=headers, timeout=timeout) as session:
+            recovered_hosts: set[str] = set()
+
+            @asynccontextmanager
+            async def open_media(url: str, **options: Any):
+                request = urlsplit(url)
+                host = (request.hostname or "").rstrip(".")
+                if request.scheme == "https" and host in recovered_hosts:
+                    options["ssl"] = _public_ca_context()
+                async with AsyncExitStack() as stack:
+                    try:
+                        response = await stack.enter_async_context(session.get(url, **options))
+                    except aiohttp.ClientConnectorCertificateError as error:
+                        if (
+                            "ssl" in options
+                            or request.scheme != "https"
+                            or not host.endswith(_GETCOURSE_CDN_SUFFIX)
+                            or error.host.rstrip(".").lower() != host
+                            or getattr(error.certificate_error, "verify_code", None)
+                            != _TLS_CERTIFICATE_EXPIRED
+                            or (is_cancelled and is_cancelled())
+                        ):
+                            raise
+                        response = await stack.enter_async_context(
+                            session.get(url, ssl=_public_ca_context(), **options)
+                        )
+                        if host not in recovered_hosts:
+                            recovered_hosts.add(host)
+                            emit(
+                                event(
+                                    DownloadEventType.LOG,
+                                    "HTTPS-подключение к видеосерверу прошло с набором certifi",
+                                    stage="network",
+                                    error_code="TLS_CERTIFI_RECOVERED",
+                                )
+                            )
+                    yield response
+
             try:
-                async with session.get(playlist_url) as response:
+                async with open_media(playlist_url) as response:
                     response.raise_for_status()
                     playlist = await response.text()
             except Exception as error:
@@ -903,7 +951,7 @@ class HlsDownloader:
             if key_declaration is not None:
                 key_host = urlsplit(key_declaration.uri).netloc
                 try:
-                    async with session.get(key_declaration.uri) as response:
+                    async with open_media(key_declaration.uri) as response:
                         response.raise_for_status()
                         key_data = await response.read()
                     if len(key_data) != 16:
@@ -1011,7 +1059,7 @@ class HlsDownloader:
                         async with pool.request():
                             if is_cancelled and is_cancelled():
                                 return
-                            async with session.get(
+                            async with open_media(
                                 resource.url, headers=request_headers
                             ) as response:
                                 response.raise_for_status()
