@@ -359,11 +359,16 @@ class SubprocessDownloadGateway:
                         if event.type in {DownloadEventType.LOG, DownloadEventType.PROGRESS}
                         else logging.INFO
                     )
+                    tls_details = (
+                        f" tls_verify_code={event.tls_verify_code}"
+                        if event.tls_verify_code is not None
+                        else ""
+                    )
                     _LOGGER.log(
                         level,
                         "worker_event gateway=%x run=%x type=%s stage=%s error_code=%s "
                         "lesson_ordinal=%s event_count=%s progress_count=%s current=%s total=%s "
-                        "downloaded=%s already_present=%s no_video=%s failed=%s cancelled=%s",
+                        "downloaded=%s already_present=%s no_video=%s failed=%s cancelled=%s%s",
                         id(self),
                         run_id,
                         event.type.value,
@@ -379,6 +384,7 @@ class SubprocessDownloadGateway:
                         event.no_video,
                         event.failed_count,
                         event.cancelled,
+                        tls_details,
                     )
                 if event.type is DownloadEventType.AUTH_REQUIRED:
                     waiting_for_authentication = True

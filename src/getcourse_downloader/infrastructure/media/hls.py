@@ -58,24 +58,55 @@ _VOLATILE_QUERY_PARAMETERS = {
     "signature",
     "token",
 }
+# OpenSSL X509_V_ERR_* values from SSLCertVerificationError.verify_code.
+_TLS_VERIFY_REASONS = {
+    2: "не найден сертификат издателя",
+    9: "срок действия сертификата ещё не начался",
+    10: "срок действия сертификата истёк",
+    18: "самоподписанный сертификат сервера отсутствует в доверенных",
+    19: "в цепочке есть недоверенный самоподписанный сертификат",
+    20: "не найден доверенный сертификат издателя",
+    21: "не удалось проверить подпись сертификата сервера",
+    23: "сертификат отозван",
+    27: "сертификат не считается доверенным для этой цели",
+    62: "сертификат не соответствует имени сервера",
+    64: "сертификат не соответствует IP-адресу сервера",
+}
 
 
-def _download_error_details(error: BaseException, *, playlist: bool = False) -> tuple[str, str]:
+@dataclass(frozen=True, slots=True)
+class _DownloadFailure:
+    code: str
+    summary: str
+    tls_verify_code: int | None = None
+    source_host: str = ""
+
+
+def _download_error_details(error: BaseException, *, playlist: bool = False) -> _DownloadFailure:
     if isinstance(error, aiohttp.ClientResponseError) and error.status:
-        return f"HTTP_{error.status}", f"Сервер вернул HTTP {error.status}"
+        return _DownloadFailure(f"HTTP_{error.status}", f"Сервер вернул HTTP {error.status}")
     if isinstance(error, aiohttp.ClientConnectorDNSError):
-        return "DNS_FAILED", "Не удалось найти сервер видео"
+        return _DownloadFailure("DNS_FAILED", "Не удалось найти сервер видео")
     if isinstance(error, aiohttp.ClientConnectorCertificateError):
-        return "TLS_FAILED", "Не удалось установить защищённое соединение с сервером видео"
+        summary = "Не удалось проверить HTTPS-сертификат сервера видео"
+        verify_code = getattr(error.certificate_error, "verify_code", None)
+        if type(verify_code) is not int:
+            return _DownloadFailure("TLS_FAILED", summary, source_host=error.host)
+        reason = _TLS_VERIFY_REASONS.get(verify_code)
+        if reason:
+            summary = f"{summary} — {reason}"
+        return _DownloadFailure(
+            "TLS_FAILED", f"{summary} (код OpenSSL {verify_code})", verify_code, error.host
+        )
     if isinstance(error, (asyncio.TimeoutError, TimeoutError, aiohttp.ServerTimeoutError)):
-        return "NETWORK_TIMEOUT", "Превышено время ожидания ответа сервера видео"
+        return _DownloadFailure("NETWORK_TIMEOUT", "Превышено время ожидания ответа сервера видео")
     if isinstance(error, aiohttp.ClientConnectorError):
-        return "CONNECTION_FAILED", "Не удалось подключиться к серверу видео"
+        return _DownloadFailure("CONNECTION_FAILED", "Не удалось подключиться к серверу видео")
     if isinstance(error, OSError) and str(error) == "empty HLS segment":
-        return "EMPTY_SEGMENT", "Сервер вернул пустой сегмент видео"
+        return _DownloadFailure("EMPTY_SEGMENT", "Сервер вернул пустой сегмент видео")
     if playlist:
-        return "PLAYLIST_REQUEST_FAILED", "Не удалось получить плейлист видео"
-    return "SEGMENT_REQUEST_FAILED", "Не удалось получить сегмент видео"
+        return _DownloadFailure("PLAYLIST_REQUEST_FAILED", "Не удалось получить плейлист видео")
+    return _DownloadFailure("SEGMENT_REQUEST_FAILED", "Не удалось получить сегмент видео")
 
 
 def extract_quality(url: str) -> int:
@@ -705,6 +736,7 @@ class HlsDownloader:
             processed_bytes: int | None = None,
             error_code: str = "",
             source_host: str = "",
+            tls_verify_code: int | None = None,
         ) -> DownloadEvent:
             return DownloadEvent(
                 event_type,
@@ -722,6 +754,7 @@ class HlsDownloader:
                 level=level,
                 error_code=error_code,
                 source_host=source_host,
+                tls_verify_code=tls_verify_code,
             )
 
         segment_stage = "audio_segments" if audio_only else "segments"
@@ -751,15 +784,16 @@ class HlsDownloader:
                     response.raise_for_status()
                     playlist = await response.text()
             except Exception as error:
-                error_code, summary = _download_error_details(error, playlist=True)
+                failure = _download_error_details(error, playlist=True)
                 emit(
                     event(
                         DownloadEventType.ERROR,
-                        summary,
+                        failure.summary,
                         stage="playlist",
                         level="error",
-                        error_code=error_code,
-                        source_host=parts.netloc,
+                        error_code=failure.code,
+                        source_host=failure.source_host or parts.netloc,
+                        tls_verify_code=failure.tls_verify_code,
                     )
                 )
                 return HlsDownloadResult(HlsDownloadStatus.FAILED)
@@ -888,8 +922,9 @@ class HlsDownloader:
                     )
                     return HlsDownloadResult(HlsDownloadStatus.FAILED)
                 except (TimeoutError, aiohttp.ClientError, OSError) as error:
-                    error_code, summary = _download_error_details(error)
-                    if error_code == "HTTP_403":
+                    failure = _download_error_details(error)
+                    summary = failure.summary
+                    if failure.code == "HTTP_403":
                         summary = (
                             "Ссылка для получения ключа истекла. Перезапустите загрузку урока."
                         )
@@ -899,8 +934,9 @@ class HlsDownloader:
                             summary,
                             stage="playlist",
                             level="error",
-                            error_code=f"HLS_KEY_{error_code}",
-                            source_host=key_host,
+                            error_code=f"HLS_KEY_{failure.code}",
+                            source_host=failure.source_host or key_host,
+                            tls_verify_code=failure.tls_verify_code,
                         )
                     )
                     return HlsDownloadResult(HlsDownloadStatus.FAILED)
@@ -921,7 +957,7 @@ class HlsDownloader:
             started_at = _monotonic()
             last_speed_report = started_at
             transferred_bytes = 0
-            segment_failures: dict[int, tuple[str, str, str]] = {}
+            segment_failures: dict[int, tuple[_DownloadFailure, str]] = {}
 
             last_chunk_report = time.monotonic()
 
@@ -993,10 +1029,8 @@ class HlsDownloader:
                         published = True
                     except (TimeoutError, aiohttp.ClientError, OSError) as error:
                         if attempt == 2:
-                            error_code, summary = _download_error_details(error)
                             segment_failures[index] = (
-                                error_code,
-                                summary,
+                                _download_error_details(error),
                                 urlsplit(resource.url).netloc,
                             )
                             return
@@ -1018,8 +1052,8 @@ class HlsDownloader:
             await pool.run(range(total), download_segment, is_cancelled)
             retry_indices = [
                 index
-                for index, failure in segment_failures.items()
-                if failure[0] in _TRANSIENT_SEGMENT_ERRORS
+                for index, (failure, _) in segment_failures.items()
+                if failure.code in _TRANSIENT_SEGMENT_ERRORS
             ]
             if retry_indices and completed and not (is_cancelled and is_cancelled()):
                 emit(
@@ -1048,17 +1082,19 @@ class HlsDownloader:
             if segment_failures:
                 failed_count = len(segment_failures)
                 failed_index = min(segment_failures)
-                error_code, summary, source_host = segment_failures[failed_index]
+                failure, source_host = segment_failures[failed_index]
                 emit(
                     event(
                         DownloadEventType.ERROR,
-                        f"{summary}: сегмент {failed_index + 1}/{total}; ошибок: {failed_count}",
+                        f"{failure.summary}: сегмент {failed_index + 1}/{total}; "
+                        f"ошибок: {failed_count}",
                         stage=segment_stage,
                         current=completed,
                         total=total,
                         level="error",
-                        error_code=error_code,
-                        source_host=source_host,
+                        error_code=failure.code,
+                        source_host=failure.source_host or source_host,
+                        tls_verify_code=failure.tls_verify_code,
                     )
                 )
                 return HlsDownloadResult(

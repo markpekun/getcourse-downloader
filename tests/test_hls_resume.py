@@ -1,12 +1,14 @@
 import asyncio
 import json
+import ssl
 from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
 import pytest
 
-from getcourse_downloader.domain.events import DownloadEventType
+from getcourse_downloader.domain.events import DownloadEvent, DownloadEventType
+from getcourse_downloader.infrastructure.diagnostics.reports import DownloadDiagnostics
 from getcourse_downloader.infrastructure.media import hls as hls_module
 from getcourse_downloader.infrastructure.media.hls import (
     HlsDownloader,
@@ -1123,6 +1125,53 @@ def test_segment_http_failure_has_safe_code_host_and_progress_for_diagnostics(tm
     assert failure.source_host == "cdn.example"
     assert (failure.current, failure.total) == (0, 1)
     assert "secret" not in failure.message
+
+
+@pytest.mark.parametrize(
+    ("verify_code", "reason"),
+    [
+        (10, "срок действия сертификата истёк"),
+        (20, "не найден доверенный сертификат издателя"),
+        (62, "сертификат не соответствует имени сервера"),
+        (999, "код OpenSSL 999"),
+        (None, "Не удалось проверить HTTPS-сертификат"),
+    ],
+)
+def test_segment_certificate_failure_survives_worker_serialization_and_report(
+    tmp_path, verify_code, reason
+):
+    playlist_url = "https://playlist.example/stream.m3u8"
+    segment_url = "https://playlist.example/seg.ts?token=fictional"
+    certificate_error = ssl.SSLCertVerificationError("raw-certificate-message")
+    if verify_code is not None:
+        certificate_error.verify_code = verify_code
+    error = aiohttp.ClientConnectorCertificateError(
+        SimpleNamespace(host="redirected-cdn.example", port=443, is_ssl=True),
+        certificate_error,
+    )
+    requests: list[str] = []
+    responses = {
+        playlist_url: _Response(text=f"#EXTM3U\n#EXTINF:1,\n{segment_url}\n"),
+        segment_url: _Response(error=error),
+    }
+
+    result, events = _run(_downloader(responses, requests), playlist_url, tmp_path / "Lesson")
+
+    assert result.status is HlsDownloadStatus.FAILED
+    assert requests.count(segment_url) == 3
+    failure = DownloadEvent.from_json(events[-1].to_json())
+    assert failure.error_code == "TLS_FAILED"
+    assert failure.tls_verify_code == verify_code
+    assert failure.stage == "segments"
+    path = DownloadDiagnostics(tmp_path).record(failure)
+    assert path is not None
+    report_text = path.read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    assert report.get("tls_verify_code") == verify_code
+    assert report["source_host"] == "redirected-cdn.example"
+    assert reason in report["summary"]
+    assert "fictional" not in report_text
+    assert "raw-certificate-message" not in report_text
 
 
 def test_unknown_playlist_failure_is_not_misreported_as_segment_failure(tmp_path):

@@ -48,7 +48,7 @@ class DownloadDiagnostics:
         self._app_version = app_version
         self._failed_lessons: dict[str, dict[str, object]] = {}
         self._no_video_lessons: dict[str, dict[str, object]] = {}
-        self._global_errors: list[dict[str, str]] = []
+        self._global_errors: list[dict[str, str | int]] = []
 
     def record(self, event: DownloadEvent) -> Path | None:
         reportable = {
@@ -66,6 +66,11 @@ class DownloadDiagnostics:
                     "error_code": event.error_code or "DOWNLOAD_FAILED",
                     "stage": event.stage,
                     "summary": _sanitize_text(event.message),
+                    **(
+                        {"tls_verify_code": event.tls_verify_code}
+                        if event.tls_verify_code is not None
+                        else {}
+                    ),
                 }
             )
             return None
@@ -128,6 +133,7 @@ class DownloadDiagnostics:
                     ("frame", event.frame),
                     ("elapsed_seconds", event.elapsed_seconds),
                     ("idle_seconds", event.idle_seconds),
+                    ("tls_verify_code", event.tls_verify_code),
                 )
                 if value is not None
             },

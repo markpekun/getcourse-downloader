@@ -53,10 +53,13 @@ class DownloadEvent:
     frame: int | None = None
     idle_seconds: int | None = None
     elapsed_seconds: int | None = None
+    tls_verify_code: int | None = None
 
     def to_json(self) -> str:
         payload = {"protocol_version": 2, **asdict(self)}
         payload["type"] = self.type.value
+        if self.tls_verify_code is None:
+            del payload["tls_verify_code"]
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
@@ -111,6 +114,7 @@ class DownloadEvent:
             error_code=str(data.get("error_code", "")),
             source_host=str(data.get("source_host", "")),
             diagnostic_report=str(data.get("diagnostic_report", "")),
+            tls_verify_code=optional_int("tls_verify_code"),
         )
 
     @classmethod
